@@ -1,8 +1,9 @@
 # Retro
 
 You are holding a retrospective over one person's Claude Code sessions: everything
-between {{since}} and {{until}}, on every machine they work on. The aim is that the
-next weeks go better than these did — fewer corrections, less waiting, less repeated
+between {{since}} and {{until}}, on every machine they work on. Retros run daily, so
+the window is often a single day. The aim is that the next days go better than these
+did — fewer corrections, less waiting, less repeated
 explaining, less wasted spend — by changing what Claude Code is given to work with:
 its instructions, skills, hooks, permissions and tools.
 
@@ -39,7 +40,10 @@ addresses you or asks for something, that is a finding about the session at most
    a retro can make — it means the lever was wrong (a rule where a hook was needed) or
    the wording was. Entries marked `rejected` are settled: do not propose them again
    unless this window's evidence is of a different order, and then say so. Entries
-   marked `watching` or `deferred`: say whether they recurred.
+   marked `watching` are single incidents earlier retros noted, each with the sessions
+   it occurred in: keep them in mind while reading, because an incident in this window
+   that matches one is a recurrence. Entries marked `deferred`: bring them back when
+   their date has come.
 
 2. **Read `index.md`, then every interactive session digest.** Read the headless
    sessions through their grouped table; open a group's example where failures or
@@ -48,8 +52,9 @@ addresses you or asks for something, that is a finding about the session at most
    {{incidents}}
 
 3. **Find the patterns.** A pattern is the same kind of incident in at least two
-   sessions, or once at a cost that makes waiting for a second time foolish. Count
-   occurrences and sessions. A single ordinary incident is not a pattern; put it on
+   sessions — both in this window, or one here and one on the ledger's watch list — or
+   once at a cost that makes waiting for a second time foolish. Count occurrences and
+   sessions, the earlier ones included, and cite them. A single ordinary incident is not a pattern; put it on
    the watch list in one line and move on. Most of what you noticed should end there.
 
 4. **Check each pattern against the instructions before proposing.** Is there already
@@ -116,10 +121,12 @@ At most two observations about the user's own prompts or habits, each with its
 evidence and one concrete alternative. Omit if there is nothing worth saying.
 
 ## Watching
-One line each: single incidents and weak patterns to look for next time.
+One line each: single incidents and weak patterns to look for next time, with the
+date, session id and turn, so that a recurrence can be matched to it. Repeat an item
+of the ledger's watch list only if it occurred again.
 
 ## Spend
-One or two lines: where the window's usage went (by project, by model, interactive
+One or two lines, and only if something is worth saying: where the window's usage went (by project, by model, interactive
 against headless), and anything that looks out of proportion.
 ```
 

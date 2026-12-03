@@ -2,7 +2,8 @@
 
 - **This repository is public.** It holds the machinery only. No names, host names,
   home paths, session content, digests, reports or ledger entries — not in code, tests,
-  examples, commit messages or the README. Test transcripts are made up
+  examples, commit messages or the README (the copyright line in `LICENSE` is the one
+  name). Test transcripts are made up
   (`tests/test_trellis.py`, class `Transcript`). Before a commit, search the staged
   files for anything that came from a real session.
 - **`bin/trellis` stays one file on the standard library.** Other machines are digested

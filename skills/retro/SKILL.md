@@ -5,8 +5,8 @@ description: Hold the trellis retro with the user - present the proposals a retr
 
 # Holding a retro
 
-Trellis digests the user's Claude Code sessions since the last retro and prepares a
-report with proposals in the background. This skill is the other half: the
+Trellis digests the user's Claude Code sessions every day and keeps a report with
+proposals for the stretch since the last retro they held. This skill is the other half: the
 conversation in which the user decides, and you make the decisions real.
 
 `trellis` below is the script two directories above this file, `bin/trellis` in the
@@ -18,7 +18,9 @@ including the notes directory, which holds `ledger.md`.
 Run `trellis pending`. It prints the bundle directory of the retro that waits.
 
 - **`report.md` is there:** that is the prepared report. Read it, and read
-  `ledger.md` in the notes directory.
+  `ledger.md` in the notes directory. A report without proposals is normal — trellis
+  only announces it after a week of them. Then the retro is short: present what it
+  found, record its watch list (step 4) and close.
 - **No `report.md`** (the background analysis failed, `meta.json` says why): do the
   analysis yourself, now. `prompts/retro.md` in the trellis checkout is the brief;
   the bundle is complete. Write the result to `report.md` in the bundle.
@@ -69,8 +71,13 @@ header describes:
 Then update earlier entries with what the report found: add an `Outcome` line to each
 adopted entry that was checked; set to `settled` what has held for two retros in a
 row; and when an adopted change did not work, say so in its outcome and link the new
-proposal that replaces it. Move the report's "Watching" items into `watching`
-entries, merging with existing ones rather than repeating them.
+proposal that replaces it.
+
+Move the report's "Watching" items into `watching` entries. Retros run daily, so most
+patterns only show across several of them, and the watch list is how a later retro
+recognises a recurrence: give each entry one line per occurrence with its date,
+session id and turn; add an occurrence to an existing entry instead of opening a
+second one; and delete a watching entry once a proposal has taken it up.
 
 Append a short `## Decisions` section to `report.md` in the bundle: one line per
 proposal with the verdict.
@@ -86,4 +93,5 @@ If the user wants to discard the retro without deciding anything, `trellis close
 again.
 
 Finish by telling the user, in a few lines: what was changed and where, what is
-waiting on them (a push, a change on another machine), and when the next retro runs.
+waiting on them (a push, a change on another machine), and that the next run
+(`trellis status` shows when) starts a new window from here.

@@ -5,10 +5,10 @@ Scheduled retrospectives over your Claude Code sessions.
 Claude Code works the way its instructions, skills, hooks and permissions let it. Most
 people tune those when something annoys them enough, in the middle of other work, from
 the one session they happen to be in. Trellis does it on a schedule and from the
-evidence: once a week it goes over **every session since the last retro, on every
-machine you work on**, looks for what keeps going wrong, and puts a handful of concrete
-changes in front of you. What you decide is recorded, and the next retro checks whether
-it worked.
+evidence: every day it goes over **every session since the last retro, on every
+machine you work on**, looks for what keeps going wrong, and — when there is something
+to decide — puts a handful of concrete changes in front of you. What you decide is
+recorded, and later retros check whether it worked.
 
 This repository is the machinery. Your sessions, the reports and the lessons stay on
 your machines.
@@ -18,9 +18,9 @@ your machines.
 ```
  every machine                 the machine that runs retros                you
 ┌──────────────────┐  ssh   ┌───────────────────────────────────┐
-│ ~/.claude/       │◄───────│ trellis run        (weekly timer) │
+│ ~/.claude/       │◄───────│ trellis run         (daily timer) │
 │  projects/*.jsonl│ digest │  1 collect  sessions since the    │
-└──────────────────┘───────►│             last retro → bundle   │
+└──────────────────┘───────►│             last run → bundle     │
                             │  2 analyse  one headless,         │
                             │             read-only claude run  │
                             │  3 deliver  report.md, inbox file,│──► "3 proposals wait"
@@ -39,17 +39,17 @@ output. `trellis` reduces each session to a digest: every prompt you typed, what
 did in between as counts and failures (failed commands, calls refused by permission
 rules or auto mode, permission prompts you had to answer, questions it asked you,
 interruptions), and Claude's closing message of each turn. A week of one person's work
-comes to roughly 25,000 tokens. Next to the digests the bundle holds an index with the
+comes to roughly 25,000 tokens, a day to a few thousand. Next to the digests the bundle holds an index with the
 counts across sessions and a copy of the instruction files those sessions loaded, so
 the analysis can judge and reword them. Other machines are digested over ssh by piping
 `bin/trellis` itself to `python3 -` — nothing is installed there.
 
 **Analyse.** One `claude -p` run reads the bundle and the ledger, following
 [`prompts/retro.md`](prompts/retro.md). It may read files and call `trellis show` to
-look behind a digest; it cannot write, edit, or run anything else. When the window is
-too large for one sitting — the first retro, or weeks in which none was held — a
-cheaper model first reads the digests in batches and notes incidents
-([`prompts/read.md`](prompts/read.md)); the analysis then works from those notes. It first checks what
+look behind a digest; it cannot write, edit, or run anything else. When there is too
+much for one sitting — the first retro, mostly — a cheaper model first reads the
+digests in batches and notes incidents ([`prompts/read.md`](prompts/read.md)); the
+analysis then works from those notes. It first checks what
 earlier retros changed, then looks for patterns — the same kind of incident in at least
 two sessions — and picks a lever for each: fix the environment, a permission rule, a
 hook, a skill, an instruction, or a habit of yours. At most five proposals, each with
@@ -59,9 +59,16 @@ its evidence, the exact change, and what to look for next time.
 [`retro` skill](skills/retro/SKILL.md)). That session presents the proposals, applies
 the ones you adopt — one commit each, never pushed — and writes every verdict into
 `ledger.md`: adopted changes with the check for next time, rejections with your reason
-so they are not proposed again. `trellis close` then moves the watermark. A retro you
-do not get to is not lost: the next run starts from the same watermark and replaces it
-with one that covers everything since the last retro you actually held.
+so they are not proposed again. `trellis close` then moves the watermark.
+
+**Daily, without nagging.** A retro stays open until you hold it. While it is open,
+each day's run reads only the sessions since the previous run and gives the analysis
+the report so far, so the report grows with the window instead of being redone. A day
+without sessions costs nothing. A report without proposals is kept but not announced:
+single incidents go on its watch list, and when one recurs a few days later it becomes
+a pattern and a proposal — that is the report you hear about. (After `quiet_days`, a
+week by default, a quiet retro is announced anyway, so the watch list gets into the
+ledger and the window closes.)
 
 ## Install
 
@@ -70,7 +77,7 @@ Needs Python 3.11+, Claude Code, and for the timer systemd (elsewhere, schedule
 
 ```bash
 git clone https://github.com/w-Teilchen/trellis.git ~/code/trellis
-~/code/trellis/bin/trellis install --calendar "Fri 17:00"
+~/code/trellis/bin/trellis install            # daily at 06:00; --calendar "..." to change
 ```
 
 `install` writes `~/.config/trellis/config.toml` (all defaults, commented), starts
@@ -83,9 +90,9 @@ Then edit the config:
 ```toml
 notes_dir = "~/somewhere/private/retro"   # ledger.md and one report per retro held
 remotes = ["server", "laptop"]            # ssh hosts with more of your sessions
-model = "opus"                            # the model of the weekly analysis
-max_budget_usd = 10.0                     # the most that run may spend
-reader_model = "sonnet"                   # pre-reads windows larger than batch_chars
+model = "opus"                            # the model of the analysis
+reader_model = "sonnet"                   # pre-reads when there is more than batch_chars
+quiet_days = 7                            # announce a retro without proposals after this
 inbox_dir = ""                            # also write the brief to <dir>/retro.md
 notify_command = ["notify-send", "Retro ready", "{headline}"]
 exclude_projects = ["/home/me/clients/*"] # working directories to leave out
@@ -94,7 +101,7 @@ exclude_projects = ["/home/me/clients/*"] # working directories to leave out
 Try it without spending anything, then for real:
 
 ```bash
-trellis run --dry-run     # builds the bundle, prints the prompt
+trellis run --dry-run     # collects, prints the prompt, leaves nothing behind
 trellis status
 trellis run               # or: systemctl --user start trellis-retro.service
 ```
@@ -115,12 +122,11 @@ directory per bundle.
 
 ## What it costs
 
-One model run per week. On a week of 14 interactive sessions the bundle is about
-100,000 characters; the run reads it, the ledger and the instruction files once. A
-window above 240,000 characters of interactive digests adds one reader run per
-240,000. The cost is reported in `meta.json` and printed by `trellis run`;
-`max_budget_usd` caps the analysis, and each reader may spend a quarter of it.
-Collecting is free and takes a second or two per machine.
+One model run on each day that had sessions, over that day's digests, the report so
+far, the ledger and the instruction files. More than 240,000 characters of interactive
+digests at once (about two weeks of one person's work) adds one reader run per 240,000.
+There is no spending cap; what each open retro has cost so far is in its `meta.json`
+and printed by `trellis run`. Collecting is free and takes a second or two per machine.
 
 ## What leaves your machine, and what an analysis can do
 
@@ -170,3 +176,7 @@ with hooks and applies them on request;
 entries written at compaction. Trellis differs in three ways: it runs on a schedule
 over all sessions and machines, it chooses between levers rather than always adding to
 CLAUDE.md, and it keeps a ledger so that each retro starts by checking the last one.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

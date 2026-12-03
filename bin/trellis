@@ -7,7 +7,7 @@ run look for patterns in it, and hands the result to you as a short list of prop
 You hold the retro in an ordinary session (the `retro` skill); what you decide is
 recorded in a ledger, and the next retro checks whether it worked.
 
-    trellis install            config, skill link and a weekly systemd user timer
+    trellis install            config, skill link and a daily systemd user timer
     trellis run                collect, analyse headless, deliver (what the timer runs)
     trellis collect            only build the bundle of digests; print its path
     trellis pending            path of the retro that waits for you, if any
@@ -40,7 +40,7 @@ SELF = os.path.abspath(__file__) if "__file__" in globals() and os.path.exists(_
 REPO = os.path.dirname(os.path.dirname(SELF)) if SELF else None
 RUN_NAME = "trellis-retro"  # the headless run's session name; such sessions are never digested
 
-# Sizes are in characters. A week of one person's sessions should fit one context
+# Sizes are in characters. Several days of one person's sessions should fit one context
 # window with room to think, so every piece of text has a cap and says when it was cut.
 NORMAL = {"prompt": 2400, "final": 1500, "error": 200, "command": 160, "events": 10, "paste": 300}
 TIGHT = {"prompt": 700, "final": 500, "error": 140, "command": 110, "events": 5, "paste": 120}
@@ -730,9 +730,9 @@ DEFAULTS = {
     "model": "opus",
     "reader_model": "sonnet",
     "batch_chars": 240000,
-    "max_budget_usd": 10.0,
     "timeout_minutes": 40,
     "first_window_days": 14,
+    "quiet_days": 7,
     "inbox_dir": "",
     "notify_command": [],
     "exclude_projects": [],
@@ -749,16 +749,19 @@ CONFIG_TEMPLATE = """\
 # machine reaches without a password. They need python3 and nothing else.
 # remotes = []
 
-# The model of the headless analysis, and the most that run may spend.
+# The model of the headless analysis, and how long one run may take.
 # model = "opus"
-# max_budget_usd = 10.0
 # timeout_minutes = 40
 
 # When the interactive digests exceed batch_chars characters, they are first read in
-# batches of that size by reader_model, which notes incidents for the analysis. Each
-# reader may spend a quarter of max_budget_usd.
+# batches of that size by reader_model, which notes incidents for the analysis.
 # reader_model = "sonnet"
 # batch_chars = 240000
+
+# A report without proposals is not delivered; the retro stays open and the next run
+# adds to it. Once it has been open this many days it is delivered anyway, so that its
+# watch list gets recorded and the window closed.
+# quiet_days = 7
 
 # How far back the very first retro looks. Later ones start where the last one ended.
 # first_window_days = 14
@@ -833,8 +836,11 @@ def bundles():
     return found
 
 
+OPEN = ("collected", "prepared", "quiet", "failed")  # bundles of a retro not yet held
+
+
 def pending_bundle():
-    waiting = [(d, m) for d, m in bundles() if m.get("status") in ("collected", "prepared", "failed")]
+    waiting = [(d, m) for d, m in bundles() if m.get("status") in OPEN]
     return waiting[-1] if waiting else (None, None)
 
 
@@ -1078,11 +1084,23 @@ PREREAD = (
 )
 
 
+CONTINUED = (
+    "\n\nThis retro was begun by an earlier run and nobody has held it yet. `previous-report.md` in the "
+    "bundle is the report so far, covering {{since}} to {{read_since}}; the bundle holds only the sessions "
+    "since then. Write the full report for the whole window: keep the earlier proposals — word for word "
+    "where the new sessions add nothing, with updated counts and incidents where they do — add what the "
+    "new sessions call for, and turn an item of its Watching list into a proposal when it has recurred. "
+    "Five proposals remain the limit; if something has to give way, move the weakest to Watching. You "
+    "cannot reread the earlier digests, but `show` still works for the sessions the earlier report cites. "
+    "In the opening lines, say what is new since the earlier report."
+)
+
+
 def batches(meta, limit):
     """The interactive digests in order, packed into groups of at most `limit` characters."""
     groups, size = [[]], 0
     for session in meta["sessions"]:
-        if session.get("headless"):
+        if session.get("headless") or session.get("carried"):
             continue
         if groups[-1] and size + session["chars"] > limit:
             groups.append([])
@@ -1092,7 +1110,7 @@ def batches(meta, limit):
     return [g for g in groups if g]
 
 
-def claude(config, directory, model, budget, text, run=subprocess.run):
+def claude(config, directory, model, text, run=subprocess.run):
     """One headless, read-only Claude Code run in the bundle. Returns (answer, cost, error).
 
     It may read, list and search files and call `trellis show`; under `dontAsk` every
@@ -1103,7 +1121,7 @@ def claude(config, directory, model, budget, text, run=subprocess.run):
         return None, 0.0, "`claude` is not on PATH"
     command = [
         binary, "-p", "--model", model, "--name", RUN_NAME, "--no-session-persistence",
-        "--permission-mode", "dontAsk", "--output-format", "json", "--max-budget-usd", str(budget),
+        "--permission-mode", "dontAsk", "--output-format", "json",
         "--add-dir", directory, "--add-dir", config["notes_dir"],
         "--allowedTools", "Read", "Glob", "Grep", "Bash(ls:*)", "Bash(grep:*)", f"Bash({SELF} show:*)",
     ]
@@ -1129,9 +1147,9 @@ def claude(config, directory, model, budget, text, run=subprocess.run):
 def analyse(config, directory, meta, run=subprocess.run):
     """Read the bundle and write the report. Returns (report, cost, error).
 
-    A normal week fits one run. A longer window — the first retro, or weeks in which
-    none was held — is first read in batches by a cheaper model that only notes
-    incidents; the retro itself then works from those notes."""
+    A day or a week fits one run. A longer stretch — the first retro, mostly — is
+    first read in batches by a cheaper model that only notes incidents; the retro
+    itself then works from those notes."""
     groups = batches(meta, config["batch_chars"])
     cost, mode = 0.0, UNATTENDED
     if len(groups) > 1:
@@ -1142,8 +1160,8 @@ def analyse(config, directory, meta, run=subprocess.run):
         def read(numbered):
             number, files = numbered
             listing = "\n".join(f"- sessions/{name}" for name in files)
-            text = prompt("read.md", config, directory, meta, files=listing)
-            return number, files, claude(config, directory, config["reader_model"], config["max_budget_usd"] / 4, text, run=run)
+            text = prompt("read.md", config, directory, meta, files=listing, since=local(utc(meta.get("read_since") or meta["since"])))
+            return number, files, claude(config, directory, config["reader_model"], text, run=run)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(read, enumerate(groups, 1)))
@@ -1159,7 +1177,9 @@ def analyse(config, directory, meta, run=subprocess.run):
         mode += PREREAD
         if unread:
             mode += " One reader failed; read these digests yourself: " + ", ".join(f"`sessions/{n}`" for n in unread) + "."
-    report, spent, error = claude(config, directory, config["model"], config["max_budget_usd"],
+    if meta.get("read_since"):
+        mode += fill(CONTINUED, {"since": local(utc(meta["since"])), "read_since": local(utc(meta["read_since"]))})
+    report, spent, error = claude(config, directory, config["model"],
                                   prompt("retro.md", config, directory, meta, mode=mode), run=run)
     return report, cost + spent, error
 
@@ -1203,47 +1223,85 @@ def deliver(config, directory, meta, report, error, run=subprocess.run):
 
 
 def run_retro(config, dry=False, run=subprocess.run):
-    """collect → analyse → deliver. An unheld earlier retro is replaced: the new bundle
-    starts at the same watermark, so it covers everything the old one did."""
-    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
-    lock = open(os.path.join(state_dir(), "lock"), "w")
-    try:
-        import fcntl
+    """collect → analyse → deliver, once a day.
 
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("another trellis run is in progress", file=sys.stderr)
-        return 1
-    stale = [d for d, m in bundles() if m.get("status") != "closed"]
-    directory = collect(config, run=run)
-    for old in stale:
-        shutil.rmtree(old, ignore_errors=True)
+    A retro stays open until the user holds it (`close`). While one is open, a run reads
+    only the sessions since the previous run and hands the analysis the report so far,
+    so the report grows with the window instead of being redone. A report without
+    proposals is kept but not delivered: the next run builds on it, and a single
+    incident on its watch list becomes a pattern when it recurs."""
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    with open(os.path.join(state_dir(), "lock"), "w") as lock:
+        try:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another trellis run is in progress", file=sys.stderr)
+            return 1
+        return run_locked(config, dry, run)
+
+
+def run_locked(config, dry, run):
+    earlier = [(d, m) for d, m in bundles() if m.get("status") in OPEN]
+    standing_dir, standing = earlier[-1] if earlier else (None, None)
+    if standing and not (standing["status"] in ("prepared", "quiet") and not standing.get("failures")
+                         and os.path.exists(os.path.join(standing_dir, "report.md"))):
+        standing_dir, standing = None, None  # nothing to build on: read the whole window again
+    directory = collect(config, since=utc(standing["until"]) if standing else None, run=run)
     with open(os.path.join(directory, "meta.json")) as f:
         meta = json.load(f)
     count = sum(meta["sources"].values())
     print(f"bundle: {directory} ({count} sessions, {meta['chars']} chars of digest)")
-    if count == 0 and not meta["failures"]:
+    if count == 0:
         shutil.rmtree(directory, ignore_errors=True)
-        print("no sessions since the last retro; nothing to do")
-        return 0
+        for host, error in meta["failures"].items():
+            print(f"{host} was not collected: {error}", file=sys.stderr)
+        print("no session activity since the last run" if standing else "no sessions since the last retro")
+        return 1 if meta["failures"] else 0
+    if standing:
+        known = {s["id"] for s in meta["sessions"]}
+        meta["sessions"] += [{**s, "carried": True} for s in standing["sessions"] if s["id"] not in known]
+        meta.update(read_since=meta["since"], since=standing["since"])
+        shutil.copyfile(os.path.join(standing_dir, "report.md"), os.path.join(directory, "previous-report.md"))
+        save_json(os.path.join(directory, "meta.json"), meta)
     if dry:
         parts = len(batches(meta, config["batch_chars"]))
         if parts > 1:
             print(f"{parts} readers ({config['reader_model']}) would go first; then:\n")
-        print(prompt("retro.md", config, directory, meta, mode=UNATTENDED + (PREREAD if parts > 1 else "")))
+        mode = UNATTENDED + (PREREAD if parts > 1 else "")
+        if standing:
+            mode += fill(CONTINUED, {"since": local(utc(meta["since"])), "read_since": local(utc(meta["read_since"]))})
+        print(prompt("retro.md", config, directory, meta, mode=mode))
+        shutil.rmtree(directory, ignore_errors=True)
         return 0
     os.makedirs(config["notes_dir"], exist_ok=True)
     report, cost, error = analyse(config, directory, meta, run=run)
-    meta.update(status="prepared" if report else "failed", cost_usd=round(cost, 2), error=error)
+    if error and standing:
+        shutil.rmtree(directory, ignore_errors=True)
+        print(f"analysis failed, the earlier report stands: {error}", file=sys.stderr)
+        return 1
+    proposals = len(re.findall(r"^###\s+\d+\.", report, re.M)) if report else None
+    days_open = (utc(meta["until"]) - utc(meta["since"])).days
+    delivered_before = bool(standing) and standing["status"] == "prepared"
+    quiet = bool(report) and proposals == 0 and not delivered_before and days_open < config["quiet_days"]
+    meta.update(status="quiet" if quiet else "prepared" if report else "failed", proposals=proposals,
+                cost_usd=round(cost + (standing or {}).get("cost_usd", 0), 2), error=error)
     if report:
         with open(os.path.join(directory, "report.md"), "w") as f:
             f.write(report + "\n")
     save_json(os.path.join(directory, "meta.json"), meta)
-    deliver(config, directory, meta, report, error, run=run)
+    for old, _ in earlier:
+        shutil.rmtree(old, ignore_errors=True)
     if error:
+        deliver(config, directory, meta, report, error, run=run)
         print(f"analysis failed: {error}", file=sys.stderr)
         return 1
-    print(f"report: {os.path.join(directory, 'report.md')} (${cost:.2f})")
+    if quiet:
+        print(f"report: {os.path.join(directory, 'report.md')} (${cost:.2f}); no proposals, so nothing is delivered")
+        return 0
+    deliver(config, directory, meta, report, error, run=run)
+    print(f"report: {os.path.join(directory, 'report.md')} (${cost:.2f}, {proposals} proposals)")
     return 0
 
 
@@ -1296,17 +1354,23 @@ One entry per proposal, newest first:
     **Check:** what the next retro should look for to tell whether it worked.
     **Outcome:** 2026-01-22: not seen again in 11 sessions.
 
+    ## 2026-01-15-w1 · watching
+    **Seen:** what happened, in a sentence.
+    - 2026-01-14 · 3f9a01c2 turn 4 — the incident in a clause.
+    - 2026-01-19 · b77e4d10 turn 2 — a recurrence; two make a pattern.
+
 The status is one of: `adopted` (changed, being checked), `settled` (checked and
 working — or retired; say which), `rejected` (with the reason, in the user's words
-where possible), `deferred` (decide later; say when), `watching` (seen, below the bar
-for a proposal; note each recurrence).
+where possible), `deferred` (decide later; say when), `watching` (seen once, below
+the bar for a proposal; every occurrence is listed with its date and session, because
+retros run daily and most patterns only show across several of them).
 
 ---
 """
 
 
 def install(calendar, timer=True, run=subprocess.run):
-    """Config, notes directory, skill link and — unless told not to — the weekly timer."""
+    """Config, notes directory, skill link and — unless told not to — the daily timer."""
     path = config_path()
     if not os.path.exists(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1348,7 +1412,7 @@ def install(calendar, timer=True, run=subprocess.run):
         )
     with open(os.path.join(units, "trellis-retro.timer"), "w") as f:
         f.write(
-            "[Unit]\nDescription=Trellis retro, on a schedule\n\n[Timer]\n"
+            "[Unit]\nDescription=Trellis retro, once a day or at the next login after it\n\n[Timer]\n"
             f"OnCalendar={calendar}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
         )
     run(["systemctl", "--user", "daemon-reload"], check=False)
@@ -1381,7 +1445,9 @@ def status(config):
     print(f"watermark: {local(utc(state['watermark'])) if state.get('watermark') else 'none yet (first retro looks back ' + str(config['first_window_days']) + ' days)'}")
     directory, meta = pending_bundle()
     if directory:
-        print(f"pending:   {directory} ({meta['status']}, {sum(meta['sources'].values())} sessions)")
+        about = {"quiet": "no proposals yet, not delivered", "prepared": f"{meta.get('proposals', '?')} proposals wait",
+                 "failed": "analysis failed", "collected": "not analysed"}[meta["status"]]
+        print(f"pending:   {directory} ({about}; open since {local(utc(meta['since']))})")
     else:
         print("pending:   nothing")
     if shutil.which("systemctl"):
@@ -1411,8 +1477,8 @@ def main(argv=None):
     p.add_argument("--turn", help="N or N-M; without it, the list of turns")
     p = sub.add_parser("close", help="the pending retro was held: move the watermark")
     p.add_argument("--drop", action="store_true", help="discard the pending retro; the watermark stays")
-    p = sub.add_parser("install", help="config, notes, skill link, weekly timer")
-    p.add_argument("--calendar", default="Fri 17:00", help="systemd OnCalendar expression (default: %(default)s)")
+    p = sub.add_parser("install", help="config, notes, skill link, daily timer")
+    p.add_argument("--calendar", default="*-*-* 06:00", help="systemd OnCalendar expression (default: %(default)s)")
     p.add_argument("--no-timer", action="store_true")
     sub.add_parser("uninstall", help="remove the timer and the skill link")
     sub.add_parser("status", help="watermark, pending retro, sources, timer")

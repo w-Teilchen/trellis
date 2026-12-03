@@ -31,20 +31,20 @@ def read(path):
         return f.read()
 
 
-def at(minutes):
-    return (T0 + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+def at(minutes, start=T0):
+    return (start + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 class Transcript:
     """Builds a transcript the way Claude Code writes one, as far as trellis reads it."""
 
-    def __init__(self, session="11111111-aaaa-bbbb-cccc-000000000001", cwd="/work/app", entrypoint="cli"):
-        self.session, self.cwd, self.entrypoint, self.lines, self.n = session, cwd, entrypoint, [], 0
+    def __init__(self, session="11111111-aaaa-bbbb-cccc-000000000001", cwd="/work/app", entrypoint="cli", start=T0):
+        self.session, self.cwd, self.entrypoint, self.lines, self.n, self.start = session, cwd, entrypoint, [], 0, start
 
     def add(self, kind, minute=None, **fields):
         entry = {"type": kind, "sessionId": self.session, **fields}
         if minute is not None:
-            entry.update(timestamp=at(minute), cwd=self.cwd, entrypoint=self.entrypoint, isSidechain=fields.get("isSidechain", False), version="9.9.9")
+            entry.update(timestamp=at(minute, self.start), cwd=self.cwd, entrypoint=self.entrypoint, isSidechain=fields.get("isSidechain", False), version="9.9.9")
         self.lines.append(json.dumps(entry))
         return self
 
@@ -137,9 +137,24 @@ class Sandbox(unittest.TestCase):
             f.write("#!/bin/sh\n" + body)
         os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
-    def fake_claude(self, result="Two proposals wait for you.\n\n## Proposals\n", code=0, error=False):
+    def fake_claude(self, result="Two proposals wait for you.\n\n## Proposals\n\n### 1. One\n\n### 2. Two\n", code=0, error=False):
         answer = json.dumps({"result": result, "total_cost_usd": 1.5, "is_error": error})
-        self.program("claude", f"printf '%s\\n' \"$@\" > {self.root}/claude.args\ncat > {self.root}/claude.stdin\ncat <<'JSON'\n{answer}\nJSON\nexit {code}\n")
+        self.program("claude", f"printf '%s\\n' \"$@\" > {self.root}/claude.args\ncat > {self.root}/claude.stdin\n"
+                     f"echo run >> {self.root}/claude.runs\ncat <<'JSON'\n{answer}\nJSON\nexit {code}\n")
+
+    def runs(self):
+        path = os.path.join(self.root, "claude.runs")
+        return len(read(path).split()) if os.path.exists(path) else 0
+
+    def session_now(self, number, text="Something new."):
+        """A session whose one turn happens at this moment."""
+        t = Transcript(session=f"{number}{number}{number}{number}{number}{number}{number}{number}-aaaa-bbbb-cccc-00000000000{number}",
+                       start=dt.datetime.now(dt.timezone.utc))
+        t.user(0, text).say(0, "Done.")
+        t.write(self.projects)
+        import time
+
+        time.sleep(0.05)
 
     def window(self):
         return T0 - dt.timedelta(hours=1), T0 + dt.timedelta(hours=5)
@@ -358,7 +373,7 @@ class Retro(Sandbox):
         args = read(os.path.join(self.root, "claude.args")).split("\n")
         for expected in ("-p", "--no-session-persistence", "dontAsk", trellis.RUN_NAME, f"Bash({SCRIPT} show:*)"):
             self.assertIn(expected, args)
-        for forbidden in ("Write", "Edit", "Bash"):
+        for forbidden in ("Write", "Edit", "Bash", "--max-budget-usd"):
             self.assertNotIn(forbidden, args)
         prompt = read(os.path.join(self.root, "claude.stdin"))
         self.assertIn(directory, prompt)
@@ -397,18 +412,74 @@ class Retro(Sandbox):
         item = read(os.path.join(self.inbox, "retro.md"))
         self.assertIn("its background analysis failed", item)
 
-    def test_an_unheld_retro_is_replaced_and_covers_the_same_window(self):
+    def test_without_new_sessions_the_waiting_retro_stands(self):
+        self.fake_claude()
+        self.run_retro()
+        first, _ = trellis.pending_bundle()
+        code, _ = self.run_retro()
+        self.assertEqual((code, self.runs()), (0, 1))
+        self.assertEqual(trellis.pending_bundle()[0], first)
+        self.assertTrue(os.path.exists(os.path.join(self.inbox, "retro.md")))
+
+    def test_the_next_run_reads_only_new_sessions_and_builds_on_the_report(self):
         self.fake_claude()
         self.run_retro()
         first, first_meta = trellis.pending_bundle()
-        import time
-
-        time.sleep(1.1)
-        self.run_retro()
-        second, second_meta = trellis.pending_bundle()
-        self.assertNotEqual(first, second)
+        self.session_now(6)
+        self.fake_claude(result="Three proposals wait.\n\n### 1. One\n\n### 2. Two\n\n### 3. Three\n")
+        code, _ = self.run_retro()
+        second, meta = trellis.pending_bundle()
+        self.assertEqual((code, self.runs()), (0, 2))
         self.assertFalse(os.path.exists(first))
-        self.assertEqual(len(second_meta["sessions"]), len(first_meta["sessions"]))
+        self.assertEqual([n[-11:] for n in os.listdir(os.path.join(second, "sessions"))], ["66666666.md"])
+        self.assertTrue(read(os.path.join(second, "previous-report.md")).startswith("Two proposals wait for you."))
+        self.assertEqual((meta["since"], meta["read_since"], meta["proposals"], meta["cost_usd"]),
+                         (first_meta["since"], first_meta["until"], 3, 3.0))
+        self.assertEqual(sorted((s["id"][:4], bool(s.get("carried"))) for s in meta["sessions"]), [("1111", True), ("6666", False)])
+        prompt = read(os.path.join(self.root, "claude.stdin"))
+        self.assertIn("`previous-report.md`", prompt)
+        self.assertNotIn("{{", prompt)
+        self.assertTrue(read(os.path.join(self.inbox, "retro.md")).startswith("Three proposals wait."))
+        shown = subprocess.run([sys.executable, SCRIPT, "show", "1111"], capture_output=True, text=True)
+        self.assertIn("turn 1 ·", shown.stdout)  # a session the earlier report cites can still be opened
+
+    def test_a_report_without_proposals_waits_quietly_until_there_is_one(self):
+        os.remove(os.path.join(self.projects, "-work-app", "11111111-aaaa-bbbb-cccc-000000000001.jsonl"))
+        self.session_now(7)
+        self.fake_claude(result="Nothing cleared the bar.\n\n## Watching\n- one incident\n")
+        code = trellis.run_retro(self.config(first_window_days=1))
+        _, meta = trellis.pending_bundle()
+        self.assertEqual((code, meta["status"], meta["proposals"]), (0, "quiet", 0))
+        self.assertFalse(os.path.exists(os.path.join(self.inbox, "retro.md")))
+        self.session_now(8)
+        self.fake_claude(result="One proposal waits.\n\n### 1. It recurred\n")
+        self.assertEqual(trellis.run_retro(self.config(first_window_days=1)), 0)
+        directory, meta = trellis.pending_bundle()
+        self.assertEqual((meta["status"], meta["proposals"]), ("prepared", 1))
+        self.assertIn("Nothing cleared the bar.", read(os.path.join(directory, "previous-report.md")))
+        self.assertTrue(read(os.path.join(self.inbox, "retro.md")).startswith("One proposal waits."))
+
+    def test_a_quiet_retro_is_delivered_once_it_has_been_open_long_enough(self):
+        self.fake_claude(result="Nothing cleared the bar.\n")
+        code, _ = self.run_retro(quiet_days=7)  # the window reaches far back
+        self.assertEqual((code, trellis.pending_bundle()[1]["status"]), (0, "prepared"))
+        self.assertTrue(os.path.exists(os.path.join(self.inbox, "retro.md")))
+
+    def test_a_failed_run_leaves_the_earlier_report_standing(self):
+        self.fake_claude()
+        self.run_retro()
+        first, _ = trellis.pending_bundle()
+        self.session_now(9)
+        self.fake_claude(result="", code=1)
+        code, _ = self.run_retro()
+        self.assertEqual(code, 1)
+        self.assertEqual(trellis.pending_bundle()[0], first)
+        self.assertTrue(read(os.path.join(self.inbox, "retro.md")).startswith("Two proposals wait for you."))
+
+    def test_dry_run_spends_and_leaves_nothing(self):
+        self.fake_claude()
+        self.assertEqual(trellis.run_retro(self.config(first_window_days=100000), dry=True), 0)
+        self.assertEqual((self.runs(), trellis.pending_bundle()), (0, (None, None)))
 
     def test_close_moves_the_watermark_and_removes_the_digests(self):
         self.fake_claude()
@@ -442,13 +513,13 @@ class Retro(Sandbox):
 class Install(Sandbox):
     def test_install_without_timer_writes_config_ledger_and_skill_link(self):
         os.environ["TRELLIS_CONFIG"] = os.path.join(self.root, "cfg", "config.toml")
-        self.assertEqual(trellis.install("Fri 17:00", timer=False), 0)
+        self.assertEqual(trellis.install("*-*-* 06:00", timer=False), 0)
         config = trellis.load_config()
         self.assertEqual(config["model"], trellis.DEFAULTS["model"])
         self.assertTrue(os.path.exists(os.path.join(config["notes_dir"], "ledger.md")))
         link = os.path.join(self.home, ".claude", "skills", "retro")
         self.assertTrue(os.path.exists(os.path.join(link, "SKILL.md")))
-        self.assertEqual(trellis.install("Fri 17:00", timer=False), 0)  # twice is fine
+        self.assertEqual(trellis.install("*-*-* 06:00", timer=False), 0)  # twice is fine
 
     def test_unknown_config_key_is_an_error(self):
         with open(os.environ["TRELLIS_CONFIG"], "w") as f:

@@ -1,0 +1,1470 @@
+#!/usr/bin/env python3
+"""trellis: scheduled retros over Claude Code sessions.
+
+Claude Code keeps a transcript of every session. Trellis turns the sessions since the
+last retro into a digest a model can read in one sitting, has one headless Claude Code
+run look for patterns in it, and hands the result to you as a short list of proposals.
+You hold the retro in an ordinary session (the `retro` skill); what you decide is
+recorded in a ledger, and the next retro checks whether it worked.
+
+    trellis install            config, skill link and a weekly systemd user timer
+    trellis run                collect, analyse headless, deliver (what the timer runs)
+    trellis collect            only build the bundle of digests; print its path
+    trellis pending            path of the retro that waits for you, if any
+    trellis show ID [--turn N] one session in detail, for looking behind a digest
+    trellis close              the retro was held: move the watermark, tidy up
+    trellis status             watermark, pending retro, sources, timer
+    trellis digest             this machine's sessions as JSON (used over ssh)
+
+One file, standard library only: other machines are digested by piping this file to
+`python3 -` over ssh, so nothing has to be installed on them.
+"""
+
+import argparse
+import collections
+import datetime as dt
+import fnmatch
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+
+VERSION = 1
+HOME = os.path.expanduser("~")
+SELF = os.path.abspath(__file__) if "__file__" in globals() and os.path.exists(__file__) else None
+REPO = os.path.dirname(os.path.dirname(SELF)) if SELF else None
+RUN_NAME = "trellis-retro"  # the headless run's session name; such sessions are never digested
+
+# Sizes are in characters. A week of one person's sessions should fit one context
+# window with room to think, so every piece of text has a cap and says when it was cut.
+NORMAL = {"prompt": 2400, "final": 1500, "error": 200, "command": 160, "events": 10, "paste": 300}
+TIGHT = {"prompt": 700, "final": 500, "error": 140, "command": 110, "events": 5, "paste": 120}
+SESSION_CAP = 30000
+HEADLESS_CAP = 5000
+INSTRUCTION_CAP = 40000
+
+
+# ---------------------------------------------------------------- small helpers
+
+
+def utc(value):
+    """Parse a transcript or command-line timestamp into an aware UTC datetime."""
+    if isinstance(value, dt.datetime):
+        return value.astimezone(dt.timezone.utc)
+    try:
+        when = dt.datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.astimezone()  # naive means local time
+    return when.astimezone(dt.timezone.utc)
+
+
+def iso(when):
+    return when.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def local(when, fmt="%Y-%m-%d %H:%M"):
+    return when.astimezone().strftime(fmt) if when else "?"
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def clip(text, limit, tail=0.25):
+    """Cut `text` to about `limit` characters, keeping the start and some of the end."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    end = int(limit * tail)
+    head = limit - end
+    cut = len(text) - head - end
+    return f"{text[:head].rstrip()} […{cut} chars cut…] {text[-end:].lstrip()}" if end else f"{text[:head].rstrip()} […{cut} chars cut]"
+
+
+def one_line(text, limit):
+    return clip(" ".join(str(text).split()), limit, tail=0)
+
+
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
+    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{20,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}"),
+    re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_\-]{30,}"),  # Telegram bot token
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_\-.=]{20,}"),
+    re.compile(r"(://[^/\s:@]+:)[^@\s/]{3,}(@)"),  # password in a URL
+]
+SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Za-z0-9_.\-]*(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential)"
+    r"[A-Za-z0-9_.\-]*[\"']?\s*[:=]\s*[\"']?)([^\s\"',;]{6,})"
+)
+
+
+def redact(text):
+    """Replace what looks like a credential. A digest is read by a model and kept on
+    disk until the retro is closed; neither needs the value."""
+    for pattern in SECRET_PATTERNS:
+        if pattern.groups == 2:
+            text = pattern.sub(r"\1[redacted]\2", text)
+        elif pattern.groups == 1:
+            text = pattern.sub(r"\1 [redacted]", text)
+        else:
+            text = pattern.sub("[redacted]", text)
+    return SECRET_ASSIGNMENT.sub(lambda m: m.group(1) + "[redacted]", text)
+
+
+def block_text(content):
+    """The text of a message's content, whether a string or a list of blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            b.get("text", "") if isinstance(b, dict) and b.get("type") == "text" else "" for b in content
+        )
+    return "" if content is None else str(content)
+
+
+# ---------------------------------------------------------------- reading a transcript
+#
+# The transcript format is internal to Claude Code and undocumented. Everything below
+# reads defensively: unknown entry types are skipped, missing fields are tolerated, and
+# `drift` counts what could not be read so a format change shows up in the index
+# instead of silently emptying the digests.
+
+
+def command_head(command):
+    """`cd x && git status --short` -> `git status`: what a Bash call is about."""
+    assignment = re.compile(r"""^\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\$\([^)]*\)|[^\s"';&|]+)*""")
+    parts = re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", command.strip())
+    for part in parts:
+        part = part.lstrip("({ ")
+        while assignment.match(part):
+            part = assignment.sub("", part, count=1)
+        words = part.split()
+        while words and words[0] in ("do", "then", "else", "!", "time"):
+            words = words[1:]
+        if not words or words[0] in ("cd", "export", "set", "source", ".", "echo", "true", "sleep", "for", "while", "if", "done", "fi"):
+            continue
+        if not re.match(r"^[A-Za-z0-9_./~\-]+$", words[0]):
+            continue
+        head = os.path.basename(words[0])
+        if head in ("sudo", "timeout", "time", "nohup", "env", "uv", "npx", "xargs") and len(words) > 1:
+            rest = [w for w in words[1:] if not w.startswith("-") and not re.match(r"^\d+[smh]?$", w)]
+            if head == "uv" and rest[:1] == ["run"]:
+                rest = rest[1:]
+            if rest:
+                return os.path.basename(rest[0]) if head != "sudo" else "sudo " + os.path.basename(rest[0])
+        if head in ("git", "gh", "docker", "systemctl", "just", "npm", "cargo", "kubectl", "apt", "pip") and len(words) > 1:
+            sub = next((w for w in words[1:] if not w.startswith("-")), "")
+            return f"{head} {sub}".strip()
+        return head
+    return (command.split() or ["?"])[0]
+
+
+def tool_label(name, tool_input, limits):
+    """One short phrase for a tool call: the part a reader needs to recognise it."""
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    if name == "Bash":
+        return f"Bash `{one_line(tool_input.get('command', ''), limits['command'])}`"
+    if name in ("Read", "Edit", "Write", "NotebookEdit"):
+        return f"{name} {tool_input.get('file_path') or tool_input.get('notebook_path') or ''}".strip()
+    if name == "Agent":
+        kind = tool_input.get("subagent_type") or "general-purpose"
+        return f"Agent {kind} “{one_line(tool_input.get('description', ''), 60)}”"
+    if name == "Skill":
+        return f"Skill {tool_input.get('skill', '')}"
+    for key in ("pattern", "query", "url", "prompt", "description"):
+        if tool_input.get(key):
+            return f"{name} {one_line(tool_input[key], 80)}"
+    return name
+
+
+def classify_text(entry, text):
+    """Who sent a text entry of the user role: 'human', 'sdk', 'notification', 'peer',
+    'auto', 'interrupt', 'compact' or None for bookkeeping the digest ignores."""
+    if entry.get("isCompactSummary"):
+        return "compact"
+    stripped = text.lstrip()
+    if stripped.startswith("[Request interrupted by user"):
+        return "interrupt"
+    if entry.get("isMeta"):
+        return None
+    kind = (entry.get("origin") or {}).get("kind")
+    turn_origin = entry.get("turnOrigin")
+    if kind == "task-notification" or stripped.startswith("<task-notification"):
+        return "notification"
+    if kind == "peer" or stripped.startswith("<agent-message"):
+        return "peer"
+    if kind == "auto-continuation":
+        return "auto"
+    if stripped.startswith(("<local-command-stdout", "<local-command-caveat", "<bash-stdout", "<bash-stderr")):
+        return None
+    if turn_origin in ("sdk", "scheduled") or entry.get("promptSource") == "sdk":
+        return "sdk"
+    if kind == "human" or turn_origin == "human":
+        return "human"
+    return "sdk" if entry.get("entrypoint") == "sdk-cli" else "human"
+
+
+def tidy_prompt(text, limits):
+    """A prompt as the digest shows it: commands unwrapped, pastes shortened."""
+    text = text.strip()
+    command = re.search(r"<command-name>(.*?)</command-name>", text, re.S)
+    if command:
+        args = re.search(r"<command-args>(.*?)</command-args>", text, re.S)
+        return (command.group(1).strip() + " " + (args.group(1).strip() if args else "")).strip()
+    bang = re.search(r"<bash-input>(.*?)</bash-input>", text, re.S)
+    if bang:
+        return "! " + bang.group(1).strip()
+
+    def paste(match):
+        body = match.group(1).strip()
+        return f"[pasted, {len(body)} chars: {one_line(body, limits['paste'])}]"
+
+    text = re.sub(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", paste, text, flags=re.S)
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S)
+    return text.strip()
+
+
+class Turn:
+    def __init__(self, number, when, origin, prompt):
+        self.number, self.when, self.origin, self.prompt = number, when, origin, prompt
+        self.tools = collections.Counter()
+        self.bash = collections.Counter()
+        self.agents = collections.Counter()
+        self.events = []  # dicts: kind, tool, label, detail
+        self.interjections = []  # what the human typed while Claude was working
+        self.final = ""
+        self.duration_ms = 0
+        self.interrupted = False
+        self.in_window = True
+
+    def data(self):
+        return {
+            "number": self.number, "when": iso(self.when) if self.when else None, "origin": self.origin,
+            "prompt": self.prompt, "tools": dict(self.tools), "bash": dict(self.bash),
+            "agents": dict(self.agents), "events": self.events, "interjections": self.interjections,
+            "final": self.final, "duration_ms": self.duration_ms, "interrupted": self.interrupted,
+        }
+
+
+def read_session(path, since=None, until=None):
+    """Parse one transcript into a dict of session facts and turns inside the window.
+
+    Returns None when the file holds nothing of the main conversation in the window.
+    Prompts and messages are kept whole here; cutting happens when rendering.
+    """
+    s = {
+        "id": os.path.splitext(os.path.basename(path))[0], "path": path, "cwd": None, "title": None,
+        "name": None, "entrypoint": None, "version": None, "models": collections.Counter(),
+        "modes": collections.Counter(), "instructions": {}, "compactions": 0, "limit_hits": 0,
+        "cost": 0.0, "cost_before": 0.0, "first": None, "last": None, "earlier_turns": 0, "drift": 0,
+        "turns": [],
+    }
+    turns, pending, turn = [], {}, None
+    number = 0
+    clock = None  # timestamp of the last entry that had one; undated entries inherit it
+
+    def inside(when):
+        return when is not None and (since is None or when >= since) and (until is None or when < until)
+
+    def start(when, origin, prompt):
+        nonlocal turn, number
+        number += 1
+        turn = Turn(number, when, origin, prompt)
+        turn.in_window = inside(when)
+        turns.append(turn)
+
+    try:
+        handle = open(path, errors="replace")
+    except OSError:
+        return None
+    with handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                s["drift"] += 1
+                continue
+            if not isinstance(entry, dict):
+                s["drift"] += 1
+                continue
+            kind = entry.get("type")
+            when = utc(entry["timestamp"]) if entry.get("timestamp") else None
+            if when:
+                clock = when
+            if kind == "custom-title":
+                s["name"] = entry.get("customTitle") or s["name"]
+            elif kind == "agent-name":
+                s["name"] = s["name"] or entry.get("agentName")
+            elif kind == "ai-title":
+                s["title"] = entry.get("aiTitle") or s["title"]
+            elif kind == "cost-state":
+                total = entry.get("totalCostUSD") or 0.0
+                if clock and since and clock < since:
+                    s["cost_before"] = total
+                elif not (until and clock and clock >= until):
+                    s["cost"] = total
+            elif kind == "permission-mode":
+                if inside(clock):
+                    s["modes"][entry.get("permissionMode")] += 1
+            if entry.get("isSidechain"):
+                continue
+            if kind in ("user", "assistant", "system", "attachment") and when:
+                s["cwd"] = s["cwd"] or entry.get("cwd")
+                s["entrypoint"] = s["entrypoint"] or entry.get("entrypoint")
+                s["version"] = entry.get("version") or s["version"]
+                if inside(when):
+                    s["first"] = s["first"] or when
+                    s["last"] = when
+
+            if kind == "user":
+                message = entry.get("message") or {}
+                content = message.get("content")
+                results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(content, list) else []
+                if results:
+                    if turn is None:
+                        start(when, "unknown", "")
+                    decision = entry.get("permissionDecision") or {}
+                    for block in results:
+                        name, tool_input = pending.pop(block.get("tool_use_id"), ("?", {}))
+                        note = {"tool": name, "input": tool_input}
+                        text = result_text(block.get("content"))
+                        denial = entry.get("toolDenialKind")
+                        answers = entry.get("toolUseResult")
+                        if name == "AskUserQuestion" and isinstance(answers, dict) and answers.get("questions"):
+                            asked = "; ".join(str(q.get("question", "")) for q in answers["questions"] if isinstance(q, dict))
+                            given = answers.get("answers")
+                            given = "; ".join(str(v) for v in given.values()) if isinstance(given, dict) else str(given or "")
+                            turn.events.append({**note, "kind": "question", "detail": asked, "answer": given})
+                        elif denial == "user-rejected":
+                            turn.events.append({**note, "kind": "rejected", "detail": text})
+                        elif denial or decision.get("decision") == "reject":
+                            source = denial or decision.get("reasonType") or "denied"
+                            turn.events.append({**note, "kind": "denied", "source": source, "detail": text})
+                        elif block.get("is_error"):
+                            turn.events.append({**note, "kind": "error", "detail": text})
+                        elif str(decision.get("source", "")).startswith("user") and name != "AskUserQuestion":
+                            turn.events.append({**note, "kind": "asked", "detail": decision.get("grantScope") or ""})
+                    continue
+                text = block_text(content)
+                if not text.strip():
+                    continue
+                who = classify_text(entry, text)
+                if who == "compact":
+                    s["compactions"] += 1 if inside(when) else 0
+                elif who == "interrupt":
+                    if turn is not None:
+                        turn.interrupted = True
+                elif who in ("notification", "peer", "auto"):
+                    if turn is None:
+                        start(when, who, "")
+                    turn.tools["(" + who + ")"] += 1
+                elif who in ("human", "sdk"):
+                    start(when, who, text)
+
+            elif kind == "assistant":
+                message = entry.get("message") or {}
+                model = message.get("model")
+                if model and model != "<synthetic>" and inside(when):
+                    s["models"][model] += 1
+                if turn is None:
+                    start(when, "unknown", "")
+                texts = []
+                for block in message.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "text":
+                        texts.append(block.get("text", ""))
+                    elif block.get("type") == "tool_use":
+                        name, tool_input = block.get("name", "?"), block.get("input") or {}
+                        pending[block.get("id")] = (name, tool_input)
+                        turn.tools[name] += 1
+                        if name == "Bash":
+                            turn.bash[command_head(str(tool_input.get("command", "")))] += 1
+                        elif name == "Agent":
+                            label = tool_input.get("subagent_type") or "general-purpose"
+                            if tool_input.get("model"):
+                                label += "/" + str(tool_input["model"])
+                            turn.agents[label] += 1
+                        elif name == "Skill":
+                            turn.agents["skill:" + str(tool_input.get("skill", "?"))] += 1
+                if message.get("stop_reason") == "end_turn" and "".join(texts).strip():
+                    turn.final = "\n".join(texts).strip()
+
+            elif kind == "system":
+                subtype = entry.get("subtype")
+                if subtype == "turn_duration" and turn is not None:
+                    turn.duration_ms += entry.get("durationMs") or 0
+                elif subtype == "compact_boundary" and inside(when):
+                    s["compactions"] += 1
+                elif subtype == "informational" and "limit reached" in str(entry.get("content", "")).lower() and inside(when):
+                    s["limit_hits"] += 1
+
+            elif kind == "attachment":
+                attachment = entry.get("attachment") or {}
+                what = attachment.get("type")
+                if what == "instructions":
+                    for item in attachment.get("files") or []:
+                        if isinstance(item, dict) and item.get("path"):
+                            s["instructions"][item["path"]] = item.get("type") or "?"
+                elif what == "nested_memory":
+                    inner = attachment.get("content") if isinstance(attachment.get("content"), dict) else {}
+                    if attachment.get("path"):
+                        s["instructions"][attachment["path"]] = inner.get("type") or "Project"
+                elif what == "queued_command" and (attachment.get("origin") or {}).get("kind") == "human":
+                    text = attachment.get("prompt")
+                    text = text if isinstance(text, str) else block_text(text)
+                    if text.strip():
+                        if turn is None:
+                            start(when, "human", text)
+                        else:
+                            turn.interjections.append(text)
+
+    # A compact boundary and its summary are one event recorded twice.
+    s["compactions"] = (s["compactions"] + 1) // 2 if s["compactions"] else 0
+    kept = [t for t in turns if t.in_window]
+    if not kept or s["first"] is None:
+        return None
+    s["earlier_turns"] = sum(1 for t in turns if not t.in_window and t.when and since and t.when < since)
+    s["cost"] = max(0.0, s["cost"] - s["cost_before"])
+    subagents = glob.glob(os.path.join(os.path.splitext(path)[0], "subagents", "*.jsonl"))
+    s["subagents"] = len(subagents)
+    s["headless"] = s["entrypoint"] == "sdk-cli" or not any(t.origin == "human" for t in kept)
+    s["turns"] = kept
+    return s
+
+
+# ---------------------------------------------------------------- rendering a digest
+
+
+def render_event(event, limits):
+    label = tool_label(event["tool"], event.get("input"), limits)
+    detail = one_line(event.get("detail", ""), limits["error"])
+    kind = event["kind"]
+    if kind == "error":
+        return f"✗ {label} → {detail}"
+    if kind == "denied":
+        return f"⛔ denied ({event.get('source')}) {label} → {one_line(event.get('detail', ''), 90)}"
+    if kind == "rejected":
+        return f"✋ the user rejected {label} → {detail}"
+    if kind == "asked":
+        return f"🔑 permission prompt answered by the user: {label}"
+    if kind == "question":
+        return f"❓ Claude asked: {one_line(event.get('detail', ''), 260)} → answer: {one_line(event.get('answer', ''), 160) or '(none)'}"
+    return f"{kind}: {label}"
+
+
+def render_turn(turn, limits, brief=False):
+    minutes = f" · {max(1, round(turn.duration_ms / 60000))} min" if turn.duration_ms >= 60000 else ""
+    flags = " · interrupted by the user" if turn.interrupted else ""
+    out = [f"### Turn {turn.number} · {local(turn.when)} · {turn.origin}{minutes}{flags}"]
+    if brief:
+        out.append("> " + one_line(tidy_prompt(turn.prompt, limits), 200))
+        failures = sum(1 for e in turn.events if e["kind"] in ("error", "denied", "rejected"))
+        out.append(f"(shortened: {sum(turn.tools.values())} tool calls, {failures} failed or refused)")
+        return "\n".join(out)
+    prompt = clip(tidy_prompt(turn.prompt, limits), limits["prompt"]) if turn.prompt.strip() else ""
+    if prompt:
+        out.append("\n".join("> " + line for line in prompt.splitlines()))
+    tools = []
+    for name, count in turn.tools.most_common():
+        detail = ""
+        if name == "Bash" and turn.bash:
+            detail = " (" + ", ".join(f"{h}×{c}" for h, c in turn.bash.most_common(6)) + ")"
+        elif name in ("Agent", "Skill") and turn.agents:
+            wanted = [(k, c) for k, c in turn.agents.items() if k.startswith("skill:") == (name == "Skill")]
+            detail = " (" + ", ".join(f"{k.replace('skill:', '')}×{c}" for k, c in wanted) + ")" if wanted else ""
+        tools.append(f"{name}×{count}{detail}")
+    if tools:
+        out.append("tools: " + ", ".join(tools))
+    shown = turn.events[: limits["events"]]
+    out.extend(render_event(e, limits) for e in shown)
+    if len(turn.events) > len(shown):
+        rest = collections.Counter(e["kind"] for e in turn.events[len(shown):])
+        out.append("… and " + ", ".join(f"{c} more {k}" for k, c in rest.items()))
+    for text in turn.interjections:
+        out.append("💬 typed while Claude was working: " + clip(tidy_prompt(text, limits), limits["prompt"] // 2))
+    if turn.final:
+        out.append("Claude: " + clip(turn.final, limits["final"]))
+    elif turn.tools and not turn.interrupted:
+        out.append("(no closing message in this window)")
+    return "\n".join(out)
+
+
+def render_session(s, host):
+    """The digest of one session as markdown, cut to fit its cap."""
+    cap = HEADLESS_CAP if s["headless"] else SESSION_CAP
+    head = [
+        f"# {s['title'] or s['name'] or '(untitled)'}",
+        f"session {s['id']} · {host} · {s['cwd'] or '?'}",
+        f"{local(s['first'])} → {local(s['last'])} · {'headless' if s['headless'] else 'interactive'}"
+        f" · ${s['cost']:.2f} · models: {', '.join(f'{m}×{c}' for m, c in s['models'].most_common()) or '?'}",
+    ]
+    extras = []
+    if s["earlier_turns"]:
+        extras.append(f"{s['earlier_turns']} earlier turns were covered by a previous retro")
+    if s["compactions"]:
+        extras.append(f"context compacted {s['compactions']}×")
+    if s["limit_hits"]:
+        extras.append(f"usage limit reached {s['limit_hits']}×")
+    if s["subagents"]:
+        extras.append(f"{s['subagents']} subagent transcripts")
+    if s["modes"]:
+        extras.append("permission mode " + "/".join(str(m) for m in s["modes"]))
+    if extras:
+        head.append(" · ".join(extras))
+    if s["instructions"]:
+        head.append("instructions loaded: " + ", ".join(sorted(s["instructions"])))
+    head = "\n".join(head)
+
+    def build(limits, brief_middle=0):
+        turns = s["turns"]
+        parts = []
+        for i, turn in enumerate(turns):
+            edge = min(i, len(turns) - 1 - i)
+            parts.append(render_turn(turn, limits, brief=brief_middle and edge >= brief_middle))
+        return redact(head + "\n\n" + "\n\n".join(parts) + "\n")
+
+    text = build(TIGHT if s["headless"] else NORMAL)
+    if len(text) > cap:
+        text = build(TIGHT)
+    keep = 12
+    while len(text) > cap and keep >= 1:
+        text = build(TIGHT, brief_middle=keep)
+        keep //= 2
+    if len(text) > cap:
+        text = text[:cap] + f"\n[…digest cut at {cap} chars; `trellis show {s['id'][:8]}` has the rest]\n"
+    return text
+
+
+def session_record(s, host):
+    """What travels in a bundle for one session: facts for the index, and the digest."""
+    turns = s["turns"]
+    events = [e for t in turns for e in t.events]
+    human = [t for t in turns if t.origin == "human"]
+    record = {
+        "id": s["id"], "host": host, "path": s["path"], "cwd": s["cwd"], "title": s["title"], "name": s["name"],
+        "headless": s["headless"], "version": s["version"], "first": iso(s["first"]), "last": iso(s["last"]),
+        "cost": round(s["cost"], 4), "models": dict(s["models"]), "turns": len(turns),
+        "human_prompts": len(human) + sum(len(t.interjections) for t in turns),
+        "tools": dict(sum((t.tools for t in turns), collections.Counter())),
+        "bash": dict(sum((t.bash for t in turns), collections.Counter())),
+        "agents": dict(sum((t.agents for t in turns), collections.Counter())),
+        "errors": [], "denied": [], "asked": [], "rejected": 0, "questions": 0,
+        "interrupted": sum(1 for t in turns if t.interrupted),
+        "compactions": s["compactions"], "limit_hits": s["limit_hits"], "subagents": s["subagents"],
+        "instructions": s["instructions"], "drift": s["drift"],
+        "prompt_heads": [one_line(tidy_prompt(t.prompt, TIGHT), 70).lower() for t in human if t.prompt.strip()],
+        "first_prompt": redact(one_line(tidy_prompt(turns[0].prompt, TIGHT), 110)) if turns else "",
+        "digest": render_session(s, host),
+    }
+    for event in events:
+        tool_input = event.get("input") if isinstance(event.get("input"), dict) else {}
+        what = command_head(str(tool_input.get("command", ""))) if event["tool"] == "Bash" else event["tool"]
+        sample = redact(tool_label(event["tool"], tool_input, TIGHT))
+        if event["kind"] == "error":
+            record["errors"].append([what, sample])
+        elif event["kind"] == "denied":
+            record["denied"].append([what, sample, event.get("source") or ""])
+        elif event["kind"] == "asked":
+            record["asked"].append([what, sample])
+        elif event["kind"] == "rejected":
+            record["rejected"] += 1
+        elif event["kind"] == "question":
+            record["questions"] += 1
+    return record
+
+
+def surface(paths):
+    """The instructions the sessions ran under, so the retro can judge and reword them:
+    the instruction files they loaded, and the hooks and permissions in the settings."""
+    files = {}
+    for path in sorted(paths):
+        try:
+            with open(path, errors="replace") as f:
+                files[path] = redact(clip(f.read(), INSTRUCTION_CAP, tail=0))
+        except OSError:
+            files[path] = None  # gone since the session ran
+    settings = {}
+    try:
+        with open(os.path.join(HOME, ".claude", "settings.json")) as f:
+            loaded = json.load(f)
+        settings = {k: loaded[k] for k in ("hooks", "permissions", "model", "enabledPlugins") if k in loaded}
+    except (OSError, ValueError):
+        pass
+    skills = sorted(
+        os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(HOME, ".claude", "skills", "*", "SKILL.md"))
+    )
+    return {"instructions": files, "settings": json.loads(redact(json.dumps(settings))), "skills": skills}
+
+
+def digest(since, until, projects=None, exclude=()):
+    """Every session of this machine with activity in the window, as one dict."""
+    projects = projects or os.path.join(HOME, ".claude", "projects")
+    host = socket.gethostname().split(".")[0]
+    sessions, paths, skipped = [], set(), 0
+    for path in sorted(glob.glob(os.path.join(projects, "*", "*.jsonl"))):
+        try:
+            if since and os.path.getmtime(path) < since.timestamp():
+                continue
+        except OSError:
+            continue
+        s = read_session(path, since, until)
+        if s is None:
+            continue
+        if s["name"] == RUN_NAME or any(fnmatch.fnmatch(s["cwd"] or "", pattern) for pattern in exclude):
+            skipped += 1
+            continue
+        paths.update(s["instructions"])
+        sessions.append(session_record(s, host))
+    sessions.sort(key=lambda r: r["first"])
+    return {
+        "trellis": VERSION, "host": host, "since": iso(since) if since else None, "until": iso(until),
+        "sessions": sessions, "skipped": skipped, "surface": surface(paths),
+    }
+
+
+# ---------------------------------------------------------------- one session in detail
+
+
+def show(path, turn_spec=None, limit=40000):
+    """Render a transcript with its tool calls and results, for looking behind a digest."""
+    wanted = None
+    if turn_spec:
+        first, _, last = str(turn_spec).partition("-")
+        wanted = (int(first), int(last or first))
+    out, number, pending = [], 0, {}
+    try:
+        handle = open(path, errors="replace")
+    except OSError as error:
+        return f"cannot read {path}: {error}\n"
+
+    def on():
+        return wanted is None or wanted[0] <= number <= wanted[1]
+
+    listing = wanted is None
+    with handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            kind = entry.get("type")
+            when = utc(entry["timestamp"]) if entry.get("timestamp") else None
+            message = entry.get("message") or {}
+            content = message.get("content")
+            if kind == "user":
+                results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] if isinstance(content, list) else []
+                if results:
+                    if on() and not listing:
+                        for block in results:
+                            name = pending.pop(block.get("tool_use_id"), "?")
+                            mark = "✗" if block.get("is_error") else "←"
+                            out.append(f"  {mark} {name}: {one_line(result_text(block.get('content')), 700)}")
+                    continue
+                text = block_text(content)
+                who = classify_text(entry, text) if text.strip() else None
+                if who in ("human", "sdk"):
+                    number += 1
+                    if listing:
+                        out.append(f"turn {number} · {local(when)} · {who} · {one_line(tidy_prompt(text, TIGHT), 150)}")
+                    elif on():
+                        out.append(f"\n## Turn {number} · {local(when)} · {who}\n{clip(tidy_prompt(text, NORMAL), 6000)}")
+                elif who in ("notification", "peer", "interrupt") and on() and not listing:
+                    out.append(f"  [{who}] {one_line(text, 300)}")
+            elif kind == "assistant" and on() and not listing:
+                for block in content or []:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "text" and block.get("text", "").strip():
+                        out.append("Claude: " + clip(block["text"], 4000))
+                    elif block.get("type") == "tool_use":
+                        pending[block.get("id")] = block.get("name", "?")
+                        tool_input = block.get("input") or {}
+                        if block.get("name") == "Bash":
+                            body = clip(str(tool_input.get("command", "")), 900)
+                        else:
+                            body = one_line(json.dumps(tool_input, ensure_ascii=False), 500)
+                        out.append(f"  → {block.get('name')}: {body}")
+            elif kind == "attachment" and on() and not listing:
+                attachment = entry.get("attachment") or {}
+                if attachment.get("type") == "queued_command" and (attachment.get("origin") or {}).get("kind") == "human":
+                    text = attachment.get("prompt")
+                    out.append("  [typed while Claude was working] " + clip(text if isinstance(text, str) else block_text(text), 2000))
+    text = redact("\n".join(out).strip() + "\n")
+    if listing:
+        return text + "\nGive --turn N or --turn N-M to see those turns with their tool calls.\n"
+    if len(text) > limit:
+        text = text[:limit] + f"\n[…cut at {limit} chars; ask for fewer turns]\n"
+    return text
+
+
+# ---------------------------------------------------------------- config and state
+
+
+DEFAULTS = {
+    "notes_dir": "~/.local/share/trellis/notes",
+    "remotes": [],
+    "model": "opus",
+    "reader_model": "sonnet",
+    "batch_chars": 240000,
+    "max_budget_usd": 10.0,
+    "timeout_minutes": 40,
+    "first_window_days": 14,
+    "inbox_dir": "",
+    "notify_command": [],
+    "exclude_projects": [],
+}
+
+CONFIG_TEMPLATE = """\
+# trellis configuration. Every key is optional; the values shown are the defaults.
+
+# Where the retro notes live: ledger.md (every proposal and what became of it) and one
+# file per retro held. These are your lessons — keep them somewhere private.
+# notes_dir = "~/.local/share/trellis/notes"
+
+# Other machines whose Claude Code sessions belong in the retro: ssh host names this
+# machine reaches without a password. They need python3 and nothing else.
+# remotes = []
+
+# The model of the headless analysis, and the most that run may spend.
+# model = "opus"
+# max_budget_usd = 10.0
+# timeout_minutes = 40
+
+# When the interactive digests exceed batch_chars characters, they are first read in
+# batches of that size by reader_model, which notes incidents for the analysis. Each
+# reader may spend a quarter of max_budget_usd.
+# reader_model = "sonnet"
+# batch_chars = 240000
+
+# How far back the very first retro looks. Later ones start where the last one ended.
+# first_window_days = 14
+
+# If set, the finished brief is also written to <inbox_dir>/retro.md, for whatever
+# shows you files from that directory.
+# inbox_dir = ""
+
+# If set, run when a retro is ready; {headline} is replaced by the brief's first line.
+# notify_command = ["notify-send", "Retro ready", "{headline}"]
+
+# Sessions whose working directory matches one of these globs are left out.
+# exclude_projects = []
+"""
+
+
+def state_dir():
+    return os.environ.get("TRELLIS_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"), "trellis"
+    )
+
+
+def config_path():
+    return os.environ.get("TRELLIS_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "trellis", "config.toml"
+    )
+
+
+def load_config():
+    config = dict(DEFAULTS)
+    path = config_path()
+    if os.path.exists(path):
+        import tomllib  # Python 3.11+; only the machine that runs retros needs it
+
+        with open(path, "rb") as f:
+            loaded = tomllib.load(f)
+        unknown = sorted(set(loaded) - set(DEFAULTS))
+        if unknown:
+            raise SystemExit(f"{path}: unknown key(s): {', '.join(unknown)}")
+        config.update(loaded)
+    for key in ("notes_dir", "inbox_dir"):
+        config[key] = os.path.expanduser(config[key]) if config[key] else ""
+    return config
+
+
+def load_state():
+    try:
+        with open(os.path.join(state_dir(), "state.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def bundles():
+    """[(directory, meta)] of every bundle on disk, oldest first."""
+    found = []
+    for meta_path in sorted(glob.glob(os.path.join(state_dir(), "retros", "*", "meta.json"))):
+        try:
+            with open(meta_path) as f:
+                found.append((os.path.dirname(meta_path), json.load(f)))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def pending_bundle():
+    waiting = [(d, m) for d, m in bundles() if m.get("status") in ("collected", "prepared", "failed")]
+    return waiting[-1] if waiting else (None, None)
+
+
+# ---------------------------------------------------------------- collecting a bundle
+
+
+def remote_digest(host, since, until, exclude, run=subprocess.run):
+    """Digest another machine by running this very file there. Returns (data, error)."""
+    args = ["digest", "--until", iso(until)] + (["--since", iso(since)] if since else [])
+    for pattern in exclude:
+        args += ["--exclude", pattern]
+    command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "python3 - " + " ".join(shlex.quote(a) for a in args)]
+    try:
+        with open(SELF) as source:
+            proc = run(command, stdin=source, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"{type(error).__name__}: {error}"
+    if proc.returncode != 0:
+        return None, one_line(proc.stderr or "no output", 300)
+    try:
+        return json.loads(proc.stdout), None
+    except ValueError:
+        return None, "the answer was not JSON: " + one_line(proc.stdout, 200)
+
+
+def table(rows, header):
+    out = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    out += ["| " + " | ".join(str(c).replace("|", "\\|").replace("\n", " ") for c in row) + " |" for row in rows]
+    return "\n".join(out)
+
+
+def write_index(directory, since, until, sources, failures, records):
+    """index.md: what the bundle holds, and the counts a reader should not have to make."""
+    interactive = [r for r in records if not r["headless"]]
+    headless = [r for r in records if r["headless"]]
+    out = [
+        "# Retro bundle",
+        "",
+        f"Window: {local(since) if since else 'the beginning'} → {local(until)} (local time of this machine).",
+        f"{len(interactive)} interactive and {len(headless)} headless sessions, "
+        f"{sum(r['human_prompts'] for r in records)} prompts typed by the user, "
+        f"${sum(r['cost'] for r in records):.2f} of usage as Claude Code recorded it.",
+        f"The interactive digests come to {sum(r['chars'] for r in interactive):,} characters.",
+        "",
+        "Counts below are computed, not judged. Session digests are in `sessions/`, the "
+        "instruction files those sessions loaded in `instructions/`.",
+        "",
+        "## Sources",
+        "",
+    ]
+    for host, count in sources.items():
+        out.append(f"- {host}: {count} sessions")
+    for host, error in failures.items():
+        out.append(f"- **{host}: not collected** ({error}). Its sessions are missing from this bundle.")
+    drift = sum(r["drift"] for r in records)
+    if drift:
+        out.append(f"- {drift} transcript lines could not be parsed — the transcript format may have changed.")
+
+    def counted(key, index=0):
+        totals, where, sample = collections.Counter(), collections.defaultdict(set), {}
+        for r in records:
+            for item in r[key]:
+                totals[item[index]] += 1
+                where[item[index]].add(r["id"])
+                sample.setdefault(item[index], item[1])
+        return [(what, n, len(where[what]), sample[what]) for what, n in totals.most_common(15)]
+
+    calls = sum((collections.Counter(r["bash"]) for r in records), collections.Counter())
+    tools = sum((collections.Counter(r["tools"]) for r in records), collections.Counter())
+    failing = [(what, f"{n} of {max(calls.get(what, 0), tools.get(what, 0), n)}", k, sample)
+               for what, n, k, sample in counted("errors") if n >= 2]
+    if failing:
+        out += ["", "## Commands and tools that failed more than once", "",
+                table(failing, ["what", "failed", "sessions", "one example"])]
+    denied = counted("denied")
+    if denied:
+        out += ["", "## Calls refused by permission rules, hooks or auto mode", "",
+                table(denied, ["what", "times", "sessions", "one example"])]
+    asked = counted("asked")
+    if asked:
+        out += ["", "## Permission prompts the user had to answer", "",
+                table(asked, ["what", "times", "sessions", "one example"])]
+    other = []
+    for label, key in (("turns the user interrupted", "interrupted"), ("tool calls the user rejected", "rejected"),
+                       ("questions Claude put to the user", "questions"), ("context compactions", "compactions"),
+                       ("usage-limit stops", "limit_hits")):
+        total = sum(r[key] for r in records)
+        if total:
+            other.append(f"- {total} {label} in {sum(1 for r in records if r[key])} sessions")
+    if other:
+        out += ["", "## Other friction", ""] + other
+
+    heads = collections.defaultdict(set)
+    for r in interactive:
+        for head in r["prompt_heads"]:
+            if len(head) >= 12:
+                heads[head].add(r["id"])
+    repeated = sorted(((len(ids), head) for head, ids in heads.items() if len(ids) >= 2), reverse=True)[:10]
+    if repeated:
+        out += ["", "## Prompts that open the same way in several sessions", ""]
+        out += [f"- {n} sessions: “{head}”" for n, head in repeated]
+
+    agents = sum((collections.Counter(r["agents"]) for r in records), collections.Counter())
+    models = sum((collections.Counter(r["models"]) for r in records), collections.Counter())
+    out += ["", "## Usage", "",
+            "- tools: " + ", ".join(f"{k}×{v}" for k, v in tools.most_common(14)),
+            "- most-run commands: " + ", ".join(f"{k}×{v}" for k, v in calls.most_common(14)),
+            "- assistant messages by model: " + ", ".join(f"{k}×{v}" for k, v in models.most_common())]
+    if agents:
+        out.append("- subagents and skills: " + ", ".join(f"{k}×{v}" for k, v in agents.most_common(14)))
+
+    loaded = collections.Counter()
+    for r in records:
+        for path in r["instructions"]:
+            loaded[(r["host"], path)] += 1
+    if loaded:
+        rows = [(host, path, n) for (host, path), n in sorted(loaded.items(), key=lambda kv: (-kv[1], kv[0]))]
+        out += ["", "## Instruction files loaded", "", table(rows, ["host", "path", "sessions"]), "",
+                "Copies as they are now: `instructions/<host>/`, with `MANIFEST.md` mapping file names to paths."]
+
+    if interactive:
+        rows = [
+            (f"sessions/{r['file']}", r["cwd"] or "?", local(utc(r["first"]), "%m-%d %H:%M"), r["human_prompts"],
+             f"${r['cost']:.2f}", len(r["errors"]) + len(r["denied"]), r["title"] or r["name"] or "")
+            for r in interactive
+        ]
+        out += ["", "## Interactive sessions", "",
+                table(rows, ["digest", "working directory", "start", "prompts", "cost", "failed", "title"])]
+    if headless:
+        groups = collections.defaultdict(list)
+        for r in headless:
+            groups[(r["host"], r["cwd"] or "?", r["name"] or r["title"] or r["first_prompt"][:60])].append(r)
+        rows = []
+        ordered = sorted(groups.items(), key=lambda kv: -len(kv[1]))
+        for (host, cwd, label), members in ordered[:30]:
+            worst = max(members, key=lambda r: len(r["errors"]) + len(r["denied"]))
+            rows.append((host, cwd, label, len(members), f"${sum(r['cost'] for r in members):.2f}",
+                         sum(len(r["errors"]) + len(r["denied"]) for r in members), f"sessions/{worst['file']}"))
+        out += ["", "## Headless sessions, grouped", "",
+                "Nobody typed in these. Each has a digest; the last column names the one with the most failures.", "",
+                table(rows, ["host", "working directory", "what", "runs", "cost", "failed", "example"])]
+        if len(ordered) > 30:
+            out.append(f"\n… and {len(ordered) - 30} more groups of one or two runs each.")
+    with open(os.path.join(directory, "index.md"), "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def collect(config, since=None, until=None, run=subprocess.run, local_digest=None):
+    """Build a bundle from this machine and the configured remotes. Returns its directory."""
+    state = load_state()
+    until = until or now()
+    if since is None:
+        since = utc(state["watermark"]) if state.get("watermark") else until - dt.timedelta(days=config["first_window_days"])
+    exclude = config["exclude_projects"]
+    parts, failures = [], {}
+    parts.append(local_digest(since, until) if local_digest else digest(since, until, exclude=exclude))
+    for host in config["remotes"]:
+        data, error = remote_digest(host, since, until, exclude, run=run)
+        if error:
+            failures[host] = error
+        else:
+            data["ssh"] = host
+            parts.append(data)
+
+    directory = os.path.join(state_dir(), "retros", until.astimezone().strftime("%Y-%m-%dT%H%M%S"))
+    while os.path.exists(directory):
+        directory += "+"
+    os.makedirs(os.path.join(directory, "sessions"), mode=0o700)
+    os.chmod(state_dir(), 0o700)
+    records, sources, lookup = [], {}, []
+    for part in parts:
+        host = part["host"]
+        sources[host] = len(part["sessions"])
+        for r in part["sessions"]:
+            r["file"] = f"{host}--{r['id'][:8]}.md"
+            r["chars"] = len(r["digest"])
+            with open(os.path.join(directory, "sessions", r["file"]), "w") as f:
+                f.write(r.pop("digest"))
+            lookup.append({"id": r["id"], "host": host, "ssh": part.get("ssh"), "path": r["path"], "file": r["file"],
+                           "chars": r["chars"], "headless": r["headless"]})
+            records.append(r)
+        folder = os.path.join(directory, "instructions", host)
+        os.makedirs(folder, exist_ok=True)
+        manifest = [f"# Instructions on {host}", ""]
+        for path, text in part["surface"]["instructions"].items():
+            name = re.sub(r"[^A-Za-z0-9._-]+", "_", path.replace(HOME, "~")).strip("_")
+            if text is None:
+                manifest.append(f"- (gone) — `{path}` no longer exists")
+                continue
+            with open(os.path.join(folder, name), "w") as f:
+                f.write(text + "\n")
+            manifest.append(f"- `{name}` — `{path}`, {len(text)} chars")
+        manifest += ["", f"Skills in ~/.claude/skills: {', '.join(part['surface']['skills']) or 'none'}",
+                     "", "`settings.json` here holds only the hooks, permissions, model and plugins of ~/.claude/settings.json."]
+        with open(os.path.join(folder, "MANIFEST.md"), "w") as f:
+            f.write("\n".join(manifest) + "\n")
+        save_json(os.path.join(folder, "settings.json"), part["surface"]["settings"])
+    write_index(directory, since, until, sources, failures, records)
+    save_json(os.path.join(directory, "meta.json"), {
+        "status": "collected", "since": iso(since), "until": iso(until), "sources": sources,
+        "failures": failures, "sessions": lookup,
+        "chars": sum(os.path.getsize(p) for p in glob.glob(os.path.join(directory, "sessions", "*.md"))),
+    })
+    return directory
+
+
+# ---------------------------------------------------------------- the headless analysis
+
+
+def fill(template, values):
+    for key, value in values.items():
+        template = template.replace("{{" + key + "}}", str(value))
+    return template
+
+
+def prompt(name, config, directory, meta, **more):
+    def text(file):
+        with open(os.path.join(REPO, "prompts", file)) as f:
+            return f.read()
+
+    template = text(name)
+    incidents = text("incidents.md").rstrip()
+    indent = re.search(r"^([ \t]*)\{\{incidents\}\}", template, re.M)
+    if indent and indent.group(1):
+        incidents = incidents.replace("\n", "\n" + indent.group(1))
+    return fill(template, {
+        "incidents": incidents, "bundle": directory, "notes": config["notes_dir"],
+        "trellis": SELF, "since": local(utc(meta["since"])), "until": local(utc(meta["until"])), **more,
+    })
+
+
+UNATTENDED = (
+    "You are running unattended: nobody answers questions, and you can read but not change anything. "
+    "Your final message is the whole product — it is saved as the retro report and shown to the user as written."
+)
+PREREAD = (
+    "\n\nThe window is too large to read in one sitting, so readers have gone through the interactive "
+    "session digests in batches and noted the incidents they found: `readers/*.md` in the bundle. Work "
+    "from those notes instead of reading every digest, and open the digest (or use `show`) for every "
+    "incident you build a proposal on — a reader's note is a lead, not evidence."
+)
+
+
+def batches(meta, limit):
+    """The interactive digests in order, packed into groups of at most `limit` characters."""
+    groups, size = [[]], 0
+    for session in meta["sessions"]:
+        if session.get("headless"):
+            continue
+        if groups[-1] and size + session["chars"] > limit:
+            groups.append([])
+            size = 0
+        groups[-1].append(session["file"])
+        size += session["chars"]
+    return [g for g in groups if g]
+
+
+def claude(config, directory, model, budget, text, run=subprocess.run):
+    """One headless, read-only Claude Code run in the bundle. Returns (answer, cost, error).
+
+    It may read, list and search files and call `trellis show`; under `dontAsk` every
+    other tool call is refused. Its own transcript is not saved, so no retro ever
+    digests a retro."""
+    binary = shutil.which("claude")
+    if not binary:
+        return None, 0.0, "`claude` is not on PATH"
+    command = [
+        binary, "-p", "--model", model, "--name", RUN_NAME, "--no-session-persistence",
+        "--permission-mode", "dontAsk", "--output-format", "json", "--max-budget-usd", str(budget),
+        "--add-dir", directory, "--add-dir", config["notes_dir"],
+        "--allowedTools", "Read", "Glob", "Grep", "Bash(ls:*)", "Bash(grep:*)", f"Bash({SELF} show:*)",
+    ]
+    try:
+        proc = run(command, input=text, capture_output=True, text=True, cwd=directory,
+                   timeout=config["timeout_minutes"] * 60)
+    except subprocess.TimeoutExpired:
+        return None, 0.0, f"the headless run did not finish in {config['timeout_minutes']} minutes"
+    except OSError as error:
+        return None, 0.0, str(error)
+    try:
+        answer = json.loads(proc.stdout)
+    except ValueError:
+        return None, 0.0, f"`claude -p` exited {proc.returncode}: {one_line(proc.stderr or proc.stdout or 'no output', 300)}"
+    cost = answer.get("total_cost_usd") or 0.0
+    result = (answer.get("result") or "").strip()
+    if proc.returncode != 0 or answer.get("is_error") or not result:
+        reason = result or answer.get("subtype") or one_line(proc.stderr or "no output", 300)
+        return None, cost, f"`claude -p` exited {proc.returncode}: {one_line(reason, 300)}"
+    return result, cost, None
+
+
+def analyse(config, directory, meta, run=subprocess.run):
+    """Read the bundle and write the report. Returns (report, cost, error).
+
+    A normal week fits one run. A longer window — the first retro, or weeks in which
+    none was held — is first read in batches by a cheaper model that only notes
+    incidents; the retro itself then works from those notes."""
+    groups = batches(meta, config["batch_chars"])
+    cost, mode = 0.0, UNATTENDED
+    if len(groups) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        os.makedirs(os.path.join(directory, "readers"), exist_ok=True)
+
+        def read(numbered):
+            number, files = numbered
+            listing = "\n".join(f"- sessions/{name}" for name in files)
+            text = prompt("read.md", config, directory, meta, files=listing)
+            return number, files, claude(config, directory, config["reader_model"], config["max_budget_usd"] / 4, text, run=run)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(read, enumerate(groups, 1)))
+        unread = []
+        for number, files, (notes, spent, error) in results:
+            cost += spent
+            if error:
+                unread += files
+                print(f"reader {number} failed: {error}", file=sys.stderr)
+                continue
+            with open(os.path.join(directory, "readers", f"part-{number}.md"), "w") as f:
+                f.write(notes + "\n")
+        mode += PREREAD
+        if unread:
+            mode += " One reader failed; read these digests yourself: " + ", ".join(f"`sessions/{n}`" for n in unread) + "."
+    report, spent, error = claude(config, directory, config["model"], config["max_budget_usd"],
+                                  prompt("retro.md", config, directory, meta, mode=mode), run=run)
+    return report, cost + spent, error
+
+
+def headline(text):
+    for raw in text.splitlines():
+        line = re.sub(r"^[\s#>*\-]+", "", raw)
+        line = re.sub(r"[*_`]+", "", line).strip()
+        if line:
+            return line
+    return ""
+
+
+def deliver(config, directory, meta, report, error, run=subprocess.run):
+    """Tell the user a retro waits: an inbox file and a notification, where configured."""
+    window = f"{local(utc(meta['since']), '%Y-%m-%d')} to {local(utc(meta['until']), '%Y-%m-%d')}"
+    if report:
+        body = report
+    else:
+        body = (f"Needs you: the retro for {window} is collected, but its background analysis failed, "
+                f"so it has to be done in a session.\n\nReason: {error}")
+    item = (
+        f"{body}\n\n---\n"
+        f"For the session that picks this up: this is the trellis retro for {window}, bundle `{directory}`. "
+        f"Hold it with the `retro` skill (`{os.path.join(REPO, 'skills', 'retro', 'SKILL.md')}`): it says how "
+        f"to present the proposals, apply what is approved, record every decision in the ledger and finish "
+        f"with `{SELF} close`."
+    )
+    if config["inbox_dir"]:
+        os.makedirs(config["inbox_dir"], exist_ok=True)
+        path = os.path.join(config["inbox_dir"], "retro.md")
+        with open(path + ".tmp", "w") as f:
+            f.write(item + "\n")
+        os.replace(path + ".tmp", path)
+    if config["notify_command"]:
+        try:
+            run([part.replace("{headline}", headline(body)) for part in config["notify_command"]], timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return item
+
+
+def run_retro(config, dry=False, run=subprocess.run):
+    """collect → analyse → deliver. An unheld earlier retro is replaced: the new bundle
+    starts at the same watermark, so it covers everything the old one did."""
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    lock = open(os.path.join(state_dir(), "lock"), "w")
+    try:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another trellis run is in progress", file=sys.stderr)
+        return 1
+    stale = [d for d, m in bundles() if m.get("status") != "closed"]
+    directory = collect(config, run=run)
+    for old in stale:
+        shutil.rmtree(old, ignore_errors=True)
+    with open(os.path.join(directory, "meta.json")) as f:
+        meta = json.load(f)
+    count = sum(meta["sources"].values())
+    print(f"bundle: {directory} ({count} sessions, {meta['chars']} chars of digest)")
+    if count == 0 and not meta["failures"]:
+        shutil.rmtree(directory, ignore_errors=True)
+        print("no sessions since the last retro; nothing to do")
+        return 0
+    if dry:
+        parts = len(batches(meta, config["batch_chars"]))
+        if parts > 1:
+            print(f"{parts} readers ({config['reader_model']}) would go first; then:\n")
+        print(prompt("retro.md", config, directory, meta, mode=UNATTENDED + (PREREAD if parts > 1 else "")))
+        return 0
+    os.makedirs(config["notes_dir"], exist_ok=True)
+    report, cost, error = analyse(config, directory, meta, run=run)
+    meta.update(status="prepared" if report else "failed", cost_usd=round(cost, 2), error=error)
+    if report:
+        with open(os.path.join(directory, "report.md"), "w") as f:
+            f.write(report + "\n")
+    save_json(os.path.join(directory, "meta.json"), meta)
+    deliver(config, directory, meta, report, error, run=run)
+    if error:
+        print(f"analysis failed: {error}", file=sys.stderr)
+        return 1
+    print(f"report: {os.path.join(directory, 'report.md')} (${cost:.2f})")
+    return 0
+
+
+def close(config, drop=False):
+    """The retro was held (or is dropped): keep its report with the notes, delete the
+    digests, and move the watermark so the next retro starts where this one ended."""
+    directory, meta = pending_bundle()
+    if not directory:
+        print("no retro is waiting")
+        return 1
+    report = os.path.join(directory, "report.md")
+    if not drop:
+        if os.path.exists(report):
+            target = os.path.join(config["notes_dir"], "retros", local(utc(meta["until"]), "%Y-%m-%d") + ".md")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(report, target)
+            print(f"report kept: {target}")
+        state = load_state()
+        state["watermark"] = meta["until"]
+        save_json(os.path.join(state_dir(), "state.json"), state)
+        print(f"next retro starts at {local(utc(meta['until']))}")
+    for name in ("sessions", "instructions"):
+        shutil.rmtree(os.path.join(directory, name), ignore_errors=True)
+    meta["status"] = "dropped" if drop else "closed"
+    meta["sessions"] = []
+    save_json(os.path.join(directory, "meta.json"), meta)
+    if config["inbox_dir"]:
+        try:
+            os.remove(os.path.join(config["inbox_dir"], "retro.md"))
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- install
+
+
+LEDGER_TEMPLATE = """\
+# Retro ledger
+
+Every proposal a retro made, and what became of it. The session that holds a retro
+writes here; the next retro reads it first, checks whether adopted changes worked,
+and does not propose again what was rejected.
+
+One entry per proposal, newest first:
+
+    ## 2026-01-15-2 · adopted · hook
+    **Finding:** what was observed, with counts (sessions, occurrences).
+    **Change:** what was changed, where, and the commit.
+    **Check:** what the next retro should look for to tell whether it worked.
+    **Outcome:** 2026-01-22: not seen again in 11 sessions.
+
+The status is one of: `adopted` (changed, being checked), `settled` (checked and
+working — or retired; say which), `rejected` (with the reason, in the user's words
+where possible), `deferred` (decide later; say when), `watching` (seen, below the bar
+for a proposal; note each recurrence).
+
+---
+"""
+
+
+def install(calendar, timer=True, run=subprocess.run):
+    """Config, notes directory, skill link and — unless told not to — the weekly timer."""
+    path = config_path()
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(CONFIG_TEMPLATE)
+        print(f"config written: {path}")
+    config = load_config()
+    ledger = os.path.join(config["notes_dir"], "ledger.md")
+    if not os.path.exists(ledger):
+        os.makedirs(config["notes_dir"], exist_ok=True)
+        with open(ledger, "w") as f:
+            f.write(LEDGER_TEMPLATE)
+        print(f"ledger started: {ledger}")
+    link = os.path.join(HOME, ".claude", "skills", "retro")
+    source = os.path.join(REPO, "skills", "retro")
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(source):
+        pass
+    elif os.path.lexists(link):
+        print(f"skill not linked: {link} exists and is something else")
+    else:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(source, link)
+        print(f"skill linked: {link} -> {source}")
+    if not timer:
+        return 0
+    if not shutil.which("systemctl"):
+        print("no systemctl here: schedule `trellis run` yourself (cron, launchd)")
+        return 0
+    units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user")
+    os.makedirs(units, exist_ok=True)
+    claude = shutil.which("claude")
+    search = ":".join(dict.fromkeys(([os.path.dirname(claude)] if claude else []) + ["/usr/local/bin", "/usr/bin", "/bin"]))
+    with open(os.path.join(units, "trellis-retro.service"), "w") as f:
+        f.write(
+            "[Unit]\nDescription=Trellis: digest the Claude Code sessions since the last retro and prepare the report\n"
+            "After=network-online.target\n\n[Service]\nType=oneshot\n"
+            f"Environment=PATH={search}\nExecStart={SELF} run\n"
+            f"TimeoutStartSec={2 * config['timeout_minutes'] + 15}min\n"
+        )
+    with open(os.path.join(units, "trellis-retro.timer"), "w") as f:
+        f.write(
+            "[Unit]\nDescription=Trellis retro, on a schedule\n\n[Timer]\n"
+            f"OnCalendar={calendar}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+        )
+    run(["systemctl", "--user", "daemon-reload"], check=False)
+    done = run(["systemctl", "--user", "enable", "--now", "trellis-retro.timer"], check=False)
+    print(f"timer {'enabled' if done.returncode == 0 else 'NOT enabled'}: trellis-retro.timer, {calendar}")
+    return done.returncode
+
+
+def uninstall(run=subprocess.run):
+    units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd", "user")
+    if shutil.which("systemctl"):
+        run(["systemctl", "--user", "disable", "--now", "trellis-retro.timer"], check=False)
+    for name in ("trellis-retro.service", "trellis-retro.timer"):
+        try:
+            os.remove(os.path.join(units, name))
+        except OSError:
+            pass
+    link = os.path.join(HOME, ".claude", "skills", "retro")
+    if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(os.path.join(REPO, "skills", "retro")):
+        os.remove(link)
+    print("timer and skill link removed; config, notes and state are untouched")
+    return 0
+
+
+def status(config):
+    state = load_state()
+    print(f"config:    {config_path()}{'' if os.path.exists(config_path()) else ' (missing; defaults in use)'}")
+    print(f"notes:     {config['notes_dir']}")
+    print(f"sources:   this machine{''.join(', ' + h for h in config['remotes'])}")
+    print(f"watermark: {local(utc(state['watermark'])) if state.get('watermark') else 'none yet (first retro looks back ' + str(config['first_window_days']) + ' days)'}")
+    directory, meta = pending_bundle()
+    if directory:
+        print(f"pending:   {directory} ({meta['status']}, {sum(meta['sources'].values())} sessions)")
+    else:
+        print("pending:   nothing")
+    if shutil.which("systemctl"):
+        timers = subprocess.run(["systemctl", "--user", "list-timers", "trellis-retro.timer", "--no-legend"],
+                                capture_output=True, text=True).stdout.strip()
+        print(f"timer:     {' '.join(timers.split()[:4]) if timers else 'not installed'}")
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="trellis", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("digest", help="this machine's sessions in a window, as JSON")
+    p.add_argument("--since")
+    p.add_argument("--until")
+    p.add_argument("--exclude", action="append", default=[])
+    p = sub.add_parser("collect", help="build a bundle of digests and print its path")
+    p.add_argument("--since", help="start of the window instead of the watermark (ISO time, or days as a number)")
+    p = sub.add_parser("run", help="collect, analyse headless, deliver")
+    p.add_argument("--dry-run", action="store_true", help="collect and print the prompt; spend nothing")
+    sub.add_parser("pending", help="print the directory of the retro that waits")
+    p = sub.add_parser("show", help="one session with its tool calls")
+    p.add_argument("session", help="session id or the start of one, or a transcript path")
+    p.add_argument("--turn", help="N or N-M; without it, the list of turns")
+    p = sub.add_parser("close", help="the pending retro was held: move the watermark")
+    p.add_argument("--drop", action="store_true", help="discard the pending retro; the watermark stays")
+    p = sub.add_parser("install", help="config, notes, skill link, weekly timer")
+    p.add_argument("--calendar", default="Fri 17:00", help="systemd OnCalendar expression (default: %(default)s)")
+    p.add_argument("--no-timer", action="store_true")
+    sub.add_parser("uninstall", help="remove the timer and the skill link")
+    sub.add_parser("status", help="watermark, pending retro, sources, timer")
+    args = parser.parse_args(argv)
+
+    if args.command == "digest":
+        until = utc(args.until) if args.until else now()
+        since = utc(args.since) if args.since else None
+        json.dump(digest(since, until, exclude=args.exclude), sys.stdout, ensure_ascii=False)
+        return 0
+    if args.command == "show" and os.path.isfile(args.session):
+        sys.stdout.write(show(args.session, args.turn))
+        return 0
+    if SELF is None:
+        raise SystemExit("this command needs trellis installed as a file")
+    config = load_config()
+    if args.command == "collect":
+        since = None
+        if args.since:
+            since = now() - dt.timedelta(days=float(args.since)) if re.fullmatch(r"[\d.]+", args.since) else utc(args.since)
+        print(collect(config, since=since))
+        return 0
+    if args.command == "run":
+        return run_retro(config, dry=args.dry_run)
+    if args.command == "pending":
+        directory, _ = pending_bundle()
+        if not directory:
+            return 1
+        print(directory)
+        return 0
+    if args.command == "show":
+        _, meta = pending_bundle()
+        matches = [s for s in (meta or {}).get("sessions", []) if s["id"].startswith(args.session)]
+        if len(matches) != 1:
+            raise SystemExit(f"{len(matches)} sessions in the pending bundle start with {args.session!r}")
+        found = matches[0]
+        if not found.get("ssh"):
+            sys.stdout.write(show(found["path"], args.turn))
+            return 0
+        remote = "python3 - show " + shlex.quote(found["path"]) + (" --turn " + shlex.quote(args.turn) if args.turn else "")
+        with open(SELF) as source:
+            return subprocess.run(["ssh", "-o", "BatchMode=yes", found["ssh"], remote], stdin=source, timeout=120).returncode
+    if args.command == "close":
+        return close(config, drop=args.drop)
+    if args.command == "install":
+        return install(args.calendar, timer=not args.no_timer)
+    if args.command == "uninstall":
+        return uninstall()
+    if args.command == "status":
+        return status(config)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

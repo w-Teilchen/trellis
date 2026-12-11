@@ -872,7 +872,7 @@ def table(rows, header):
     return "\n".join(out)
 
 
-def write_index(directory, since, until, sources, failures, records):
+def write_index(directory, since, until, sources, failures, records, earlier=None):
     """index.md: what the bundle holds, and the counts a reader should not have to make."""
     interactive = [r for r in records if not r["headless"]]
     headless = [r for r in records if r["headless"]]
@@ -894,7 +894,12 @@ def write_index(directory, since, until, sources, failures, records):
     for host, count in sources.items():
         out.append(f"- {host}: {count} sessions")
     for host, error in failures.items():
-        out.append(f"- **{host}: not collected** ({error}). Its sessions are missing from this bundle.")
+        out.append(f"- **{host}: not collected** ({error}). Its sessions are missing from this bundle; "
+                   "the next retro reads it from the same start again.")
+    later = [(k, t) for k, t in (earlier or {}).items() if k not in failures]
+    for key, start in later:
+        out.append(f"- {'this machine' if key == LOCAL else key}: read from {local(utc(start))}, "
+                   "(the window opens earlier for a source the last retro could not collect)")
     drift = sum(r["drift"] for r in records)
     if drift:
         out.append(f"- {drift} transcript lines could not be parsed — the transcript format may have changed.")
@@ -988,17 +993,27 @@ def write_index(directory, since, until, sources, failures, records):
         f.write("\n".join(out) + "\n")
 
 
+LOCAL = "local"
+
+
 def collect(config, since=None, until=None, run=subprocess.run, local_digest=None):
     """Build a bundle from this machine and the configured remotes. Returns its directory."""
     state = load_state()
     until = until or now()
-    if since is None:
-        since = utc(state["watermark"]) if state.get("watermark") else until - dt.timedelta(days=config["first_window_days"])
+    read_from = {}  # per source, where its reading starts: "local" for this machine, else the ssh name
+    for key in [LOCAL] + list(config["remotes"]):
+        if since is not None:
+            read_from[key] = since
+        else:
+            mark = state.get("watermarks", {}).get(key) or state.get("watermark")
+            read_from[key] = utc(mark) if mark else until - dt.timedelta(days=config["first_window_days"])
+    since = min(read_from.values())
     exclude = config["exclude_projects"]
     parts, failures = [], {}
-    parts.append(local_digest(since, until) if local_digest else digest(since, until, exclude=exclude))
+    local_since = read_from[LOCAL]
+    parts.append(local_digest(local_since, until) if local_digest else digest(local_since, until, exclude=exclude))
     for host in config["remotes"]:
-        data, error = remote_digest(host, since, until, exclude, run=run)
+        data, error = remote_digest(host, read_from[host], until, exclude, run=run)
         if error:
             failures[host] = error
         else:
@@ -1038,10 +1053,11 @@ def collect(config, since=None, until=None, run=subprocess.run, local_digest=Non
         with open(os.path.join(folder, "MANIFEST.md"), "w") as f:
             f.write("\n".join(manifest) + "\n")
         save_json(os.path.join(folder, "settings.json"), part["surface"]["settings"])
-    write_index(directory, since, until, sources, failures, records)
+    earlier = {key: iso(t) for key, t in read_from.items() if t != since}
+    write_index(directory, since, until, sources, failures, records, earlier)
     save_json(os.path.join(directory, "meta.json"), {
         "status": "collected", "since": iso(since), "until": iso(until), "sources": sources,
-        "failures": failures, "sessions": lookup,
+        "failures": failures, "read_from": {key: iso(t) for key, t in read_from.items()}, "sessions": lookup,
         "chars": sum(os.path.getsize(p) for p in glob.glob(os.path.join(directory, "sessions", "*.md"))),
     })
     return directory
@@ -1263,6 +1279,8 @@ def run_locked(config, dry, run):
         known = {s["id"] for s in meta["sessions"]}
         meta["sessions"] += [{**s, "carried": True} for s in standing["sessions"] if s["id"] not in known]
         meta.update(read_since=meta["since"], since=standing["since"])
+        if standing.get("read_from"):
+            meta["read_from"] = standing["read_from"]
         shutil.copyfile(os.path.join(standing_dir, "report.md"), os.path.join(directory, "previous-report.md"))
         save_json(os.path.join(directory, "meta.json"), meta)
     if dry:
@@ -1320,6 +1338,16 @@ def close(config, drop=False):
             shutil.copyfile(report, target)
             print(f"report kept: {target}")
         state = load_state()
+        marks = state.setdefault("watermarks", {})
+        for key in [LOCAL] + list(config["remotes"]):
+            if key in meta.get("failures", {}):
+                # not read: keep where it was, so the next retro reads its sessions after all
+                start = meta.get("read_from", {}).get(key) or marks.get(key) or state.get("watermark")
+                if start:
+                    marks[key] = start
+                print(f"{key} was not collected; the next retro reads it from {local(utc(start)) if start else 'the beginning'}")
+            else:
+                marks[key] = meta["until"]
         state["watermark"] = meta["until"]
         save_json(os.path.join(state_dir(), "state.json"), state)
         print(f"next retro starts at {local(utc(meta['until']))}")
@@ -1443,6 +1471,9 @@ def status(config):
     print(f"notes:     {config['notes_dir']}")
     print(f"sources:   this machine{''.join(', ' + h for h in config['remotes'])}")
     print(f"watermark: {local(utc(state['watermark'])) if state.get('watermark') else 'none yet (first retro looks back ' + str(config['first_window_days']) + ' days)'}")
+    for key, mark in state.get("watermarks", {}).items():
+        if mark != state.get("watermark"):
+            print(f"           {'this machine' if key == LOCAL else key}: {local(utc(mark))} (not collected at the last close)")
     directory, meta = pending_bundle()
     if directory:
         about = {"quiet": "no proposals yet, not delivered", "prepared": f"{meta.get('proposals', '?')} proposals wait",

@@ -496,6 +496,31 @@ class Retro(Sandbox):
         self.assertEqual(trellis.run_retro(config), 0)
         self.assertEqual(trellis.pending_bundle(), (None, None))
 
+    def test_an_unreachable_remote_keeps_its_start_across_a_close(self):
+        self.fake_claude()
+        _, config = self.run_retro(remotes=["laptop"])
+        _, meta = trellis.pending_bundle()
+        start = meta["read_from"]["laptop"]
+        self.assertEqual(trellis.close(config), 0)
+        state = trellis.load_state()
+        self.assertEqual(state["watermarks"], {"local": meta["until"], "laptop": start})
+        # the next collect asks the remote from the old start, this machine from the close
+        directory = trellis.collect(config)
+        new = json.loads(read(os.path.join(directory, "meta.json")))
+        self.assertEqual(new["read_from"], {"local": meta["until"], "laptop": start})
+        self.assertEqual(new["since"], start)
+        self.assertIn("**laptop: not collected**", read(os.path.join(directory, "index.md")))
+
+    def test_a_remote_read_from_an_older_start_is_named_in_the_index(self):
+        self.remote()
+        state = {"watermark": "2030-01-02T00:00:00+00:00", "watermarks": {"vm": "2020-01-01T00:00:00+00:00"}}
+        trellis.save_json(os.path.join(os.environ["TRELLIS_STATE"], "state.json"), state)
+        directory = trellis.collect(self.config(remotes=["vm"]), until=self.until)
+        self.assertIn("--since 2020-01-01", read(os.path.join(self.root, "ssh.args")))
+        index = read(os.path.join(directory, "index.md"))
+        self.assertIn("Window: " + trellis.local(trellis.utc("2020-01-01T00:00:00+00:00")), index)
+        self.assertIn("- this machine: read from", index)
+
     def test_drop_leaves_the_watermark(self):
         self.fake_claude()
         _, config = self.run_retro()

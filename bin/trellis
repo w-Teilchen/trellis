@@ -1222,7 +1222,7 @@ def deliver(config, directory, meta, report, error, run=subprocess.run):
         f"For the session that picks this up: this is the trellis retro for {window}, bundle `{directory}`. "
         f"Hold it with the `retro` skill (`{os.path.join(REPO, 'skills', 'retro', 'SKILL.md')}`): it says how "
         f"to present the proposals, apply what is approved, record every decision in the ledger and finish "
-        f"with `{SELF} close`."
+        f"with `{SELF} close`, which also removes this inbox item: do not delete it yourself."
     )
     if config["inbox_dir"]:
         os.makedirs(config["inbox_dir"], exist_ok=True)

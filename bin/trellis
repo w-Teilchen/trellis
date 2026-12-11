@@ -1431,11 +1431,15 @@ def install(calendar, timer=True, run=subprocess.run):
     os.makedirs(units, exist_ok=True)
     claude = shutil.which("claude")
     search = ":".join(dict.fromkeys(([os.path.dirname(claude)] if claude else []) + ["/usr/local/bin", "/usr/bin", "/bin"]))
+    # A user unit cannot wait for network-online.target, and a timer caught up at login fires
+    # before the network is up: every remote then reads "Network is unreachable".
+    online = shutil.which("nm-online")
+    wait = f"ExecStartPre=-{online} -q -t 120\n" if online else ""
     with open(os.path.join(units, "trellis-retro.service"), "w") as f:
         f.write(
             "[Unit]\nDescription=Trellis: digest the Claude Code sessions since the last retro and prepare the report\n"
             "After=network-online.target\n\n[Service]\nType=oneshot\n"
-            f"Environment=PATH={search}\nExecStart={SELF} run\n"
+            f"Environment=PATH={search}\n{wait}ExecStart={SELF} run\n"
             f"TimeoutStartSec={2 * config['timeout_minutes'] + 15}min\n"
         )
     with open(os.path.join(units, "trellis-retro.timer"), "w") as f:

@@ -465,6 +465,43 @@ class Retro(Sandbox):
         self.assertEqual((code, trellis.pending_bundle()[1]["status"]), (0, "prepared"))
         self.assertTrue(os.path.exists(os.path.join(self.inbox, "retro.md")))
 
+    def test_a_remote_that_stays_down_does_not_cost_a_rereading(self):
+        self.fake_claude()
+        self.run_retro(remotes=["laptop"])
+        first, first_meta = trellis.pending_bundle()
+        self.assertIn("laptop", first_meta["failures"])
+        # nothing new here, the remote still down: no analysis, the report stands
+        code, _ = self.run_retro(remotes=["laptop"])
+        self.assertEqual((self.runs(), trellis.pending_bundle()[0]), (1, first))
+        # a new session: only it is read, and the remote is asked from the window's start
+        self.session_now(6)
+        self.remote()
+        code, _ = self.run_retro(remotes=["laptop"])
+        self.assertEqual(self.runs(), 2)
+        second, meta = trellis.pending_bundle()
+        self.assertEqual(meta["read_since"], first_meta["until"])
+        self.assertEqual(meta["read_from"]["laptop"], first_meta["read_from"]["laptop"])
+        self.assertIn("--since " + first_meta["read_from"]["laptop"][:10], read(os.path.join(self.root, "ssh.args")))
+        self.assertIn("not collected is read here from the window's start", read(os.path.join(self.root, "claude.stdin")))
+
+    def test_narration_before_the_outcome_line_is_dropped(self):
+        self.fake_claude(result="Bash is refused here, so I read the digests.\n\nTwo proposals wait for you.\n\n### 1. One\n\n### 2. Two\n")
+        self.run_retro()
+        directory, _ = trellis.pending_bundle()
+        self.assertTrue(read(os.path.join(directory, "report.md")).startswith("Two proposals wait for you."))
+        self.assertEqual(trellis.lead_with_outcome("No proposals this time.\n\nQuiet week."), "No proposals this time.\n\nQuiet week.")
+        self.assertEqual(trellis.lead_with_outcome("Just text.\n\nMore."), "Just text.\n\nMore.")
+
+    def test_refused_tool_calls_are_kept_with_the_bundle(self):
+        answer = json.dumps({"result": "One proposal waits.\n\n### 1. One\n", "total_cost_usd": 0.5,
+                             "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "trellis show 1111 | head"}}]})
+        self.program("claude", f"cat > /dev/null\necho run >> {self.root}/claude.runs\ncat <<'JSON'\n{answer}\nJSON\n")
+        self.run_retro()
+        _, meta = trellis.pending_bundle()
+        self.assertEqual(len(meta["refused"]), 1)
+        self.assertTrue(meta["refused"][0].startswith("Bash: "))
+        self.assertIn("trellis show 1111 | head", meta["refused"][0])
+
     def test_a_failed_run_leaves_the_earlier_report_standing(self):
         self.fake_claude()
         self.run_retro()

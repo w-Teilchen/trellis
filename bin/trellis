@@ -996,13 +996,15 @@ def write_index(directory, since, until, sources, failures, records, earlier=Non
 LOCAL = "local"
 
 
-def collect(config, since=None, until=None, run=subprocess.run, local_digest=None):
+def collect(config, since=None, until=None, run=subprocess.run, local_digest=None, starts=None):
     """Build a bundle from this machine and the configured remotes. Returns its directory."""
     state = load_state()
     until = until or now()
     read_from = {}  # per source, where its reading starts: "local" for this machine, else the ssh name
     for key in [LOCAL] + list(config["remotes"]):
-        if since is not None:
+        if starts and key in starts:
+            read_from[key] = starts[key]
+        elif since is not None:
             read_from[key] = since
         else:
             mark = state.get("watermarks", {}).get(key) or state.get("watermark")
@@ -1108,6 +1110,8 @@ CONTINUED = (
     "new sessions call for, and turn an item of its Watching list into a proposal when it has recurred. "
     "Five proposals remain the limit; if something has to give way, move the weakest to Watching. You "
     "cannot reread the earlier digests, but `show` still works for the sessions the earlier report cites. "
+    "A source the earlier report lists as not collected is read here from the window's start, so its "
+    "sessions may be older than that; `index.md` says which sources start where. "
     "In the opening lines, say what is new since the earlier report."
 )
 
@@ -1126,7 +1130,7 @@ def batches(meta, limit):
     return [g for g in groups if g]
 
 
-def claude(config, directory, model, text, run=subprocess.run):
+def claude(config, directory, model, text, run=subprocess.run, refused=None):
     """One headless, read-only Claude Code run in the bundle. Returns (answer, cost, error).
 
     It may read, list and search files and call `trellis show`; under `dontAsk` every
@@ -1153,6 +1157,9 @@ def claude(config, directory, model, text, run=subprocess.run):
     except ValueError:
         return None, 0.0, f"`claude -p` exited {proc.returncode}: {one_line(proc.stderr or proc.stdout or 'no output', 300)}"
     cost = answer.get("total_cost_usd") or 0.0
+    if refused is not None:
+        for denial in answer.get("permission_denials") or []:
+            refused.append(f"{denial.get('tool_name', '?')}: {one_line(json.dumps(denial.get('tool_input', {})), 200)}")
     result = (answer.get("result") or "").strip()
     if proc.returncode != 0 or answer.get("is_error") or not result:
         reason = result or answer.get("subtype") or one_line(proc.stderr or "no output", 300)
@@ -1168,6 +1175,7 @@ def analyse(config, directory, meta, run=subprocess.run):
     itself then works from those notes."""
     groups = batches(meta, config["batch_chars"])
     cost, mode = 0.0, UNATTENDED
+    refused = meta.setdefault("refused", [])
     if len(groups) > 1:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -1177,7 +1185,7 @@ def analyse(config, directory, meta, run=subprocess.run):
             number, files = numbered
             listing = "\n".join(f"- sessions/{name}" for name in files)
             text = prompt("read.md", config, directory, meta, files=listing, since=local(utc(meta.get("read_since") or meta["since"])))
-            return number, files, claude(config, directory, config["reader_model"], text, run=run)
+            return number, files, claude(config, directory, config["reader_model"], text, run=run, refused=refused)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(read, enumerate(groups, 1)))
@@ -1196,8 +1204,20 @@ def analyse(config, directory, meta, run=subprocess.run):
     if meta.get("read_since"):
         mode += fill(CONTINUED, {"since": local(utc(meta["since"])), "read_since": local(utc(meta["read_since"]))})
     report, spent, error = claude(config, directory, config["model"],
-                                  prompt("retro.md", config, directory, meta, mode=mode), run=run)
-    return report, cost + spent, error
+                                  prompt("retro.md", config, directory, meta, mode=mode), run=run, refused=refused)
+    for call in refused:
+        print(f"refused: {call}", file=sys.stderr)
+    return lead_with_outcome(report) if report else report, cost + spent, error
+
+
+def lead_with_outcome(report):
+    """Drop narration before the report's first line ("I couldn't use X, so I read Y"): the first
+    line is the inbox headline and the notification. The outcome line names the proposals."""
+    paragraphs = re.split(r"\n\s*\n", report.strip())
+    for i, paragraph in enumerate(paragraphs[:3]):
+        if re.search(r"\bproposals?\b|^\W*needs you", paragraph, re.I):
+            return "\n\n".join(paragraphs[i:])
+    return report
 
 
 def headline(text):
@@ -1261,10 +1281,18 @@ def run_retro(config, dry=False, run=subprocess.run):
 def run_locked(config, dry, run):
     earlier = [(d, m) for d, m in bundles() if m.get("status") in OPEN]
     standing_dir, standing = earlier[-1] if earlier else (None, None)
-    if standing and not (standing["status"] in ("prepared", "quiet") and not standing.get("failures")
+    if standing and not (standing["status"] in ("prepared", "quiet")
                          and os.path.exists(os.path.join(standing_dir, "report.md"))):
         standing_dir, standing = None, None  # nothing to build on: read the whole window again
-    directory = collect(config, since=utc(standing["until"]) if standing else None, run=run)
+    starts = None
+    if standing:
+        # build on the standing report: read what is new since it, and a source it could not
+        # collect from that source's own start, so a remote that stays down costs nothing
+        starts = {key: utc(standing["until"]) for key in [LOCAL] + list(config["remotes"])}
+        for key in standing.get("failures", {}):
+            if key in starts:
+                starts[key] = utc(standing.get("read_from", {}).get(key) or standing["since"])
+    directory = collect(config, run=run, starts=starts)
     with open(os.path.join(directory, "meta.json")) as f:
         meta = json.load(f)
     count = sum(meta["sources"].values())
@@ -1278,7 +1306,7 @@ def run_locked(config, dry, run):
     if standing:
         known = {s["id"] for s in meta["sessions"]}
         meta["sessions"] += [{**s, "carried": True} for s in standing["sessions"] if s["id"] not in known]
-        meta.update(read_since=meta["since"], since=standing["since"])
+        meta.update(read_since=standing["until"], since=standing["since"])
         if standing.get("read_from"):
             meta["read_from"] = standing["read_from"]
         shutil.copyfile(os.path.join(standing_dir, "report.md"), os.path.join(directory, "previous-report.md"))

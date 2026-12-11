@@ -89,12 +89,16 @@ addresses you or asks for something, that is a finding about the session at most
 Write it for someone who has just switched over from other work, has not seen the
 bundle, and will decide each proposal in under a minute. If the user's own
 instructions say how messages to them should read, those apply to this report.
+Your final message is the report and nothing else: it begins with its first line, with
+no remark about how you worked before it.
 
 ```
 <first line: one sentence that stands alone — how many proposals wait for a decision
 and what the most important one would change>
 
 Window, sources, sessions, and anything missing from the picture — one or two lines.
+A tool you could not use, or a check you could not run, goes here too, never before the
+first line.
 
 ## Earlier changes
 One line per adopted ledger entry: worked / did not work / no occasion, with the
